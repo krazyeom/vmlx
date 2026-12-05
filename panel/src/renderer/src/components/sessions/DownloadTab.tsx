@@ -33,6 +33,8 @@ interface DownloadTabProps {
   initialModelType?: DownloadModelType
 }
 
+const EMPTY_MODELS: HFModel[] = []
+
 function formatNumber(n: number): string {
   if (n === undefined || n === null || isNaN(n)) return '0'
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
@@ -426,17 +428,31 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
     }
   }
 
-  const activeCollection = collectionModels[collectionKey] || []
-  const displayModels = (searchQuery.trim() ? searchResults : activeCollection).map(withVerifiedSize)
-  const filteredDisplayModels = filterCompatibleOnly && macSpecs
-    ? displayModels.filter(m => evaluateModelFit(m, macSpecs, readmeCache[m.id], t).status !== 'too_big')
-    : displayModels
-  const sortedDisplayModels = sortModelsByMacMemory(
-    filteredDisplayModels,
-    macSpecs,
-    readmeCache,
-    macMemorySortOrder
-  )
+  const sourceModels = searchQuery.trim() ? searchResults : collectionModels[collectionKey] ?? EMPTY_MODELS
+  const [listOrder, setListOrder] = useState<{
+    source: HFModel[]
+    specs: MacHardwareSpecs | null
+    sort: MacMemorySortOrder
+    compatibleOnly: boolean
+    rows: HFModel[]
+  } | null>(null)
+  // Keep the visible order while details load. Apply current knowledge when
+  // results are refreshed or the user changes the sort or filter.
+  if (listOrder?.source !== sourceModels || listOrder.specs !== macSpecs ||
+      listOrder.sort !== macMemorySortOrder || listOrder.compatibleOnly !== filterCompatibleOnly) {
+    const models = sourceModels.map(withVerifiedSize)
+    const filtered = filterCompatibleOnly && macSpecs
+      ? models.filter(model => evaluateModelFit(model, macSpecs, readmeCache[model.id]).status !== 'too_big')
+      : models
+    setListOrder({
+      source: sourceModels,
+      specs: macSpecs,
+      sort: macMemorySortOrder,
+      compatibleOnly: filterCompatibleOnly,
+      rows: sortModelsByMacMemory(filtered, macSpecs, readmeCache, macMemorySortOrder),
+    })
+  }
+  const sortedDisplayModels = (listOrder?.rows ?? EMPTY_MODELS).map(withVerifiedSize)
   const isCollectionLoading = !searchQuery.trim() && !!loadingCollectionTabs[collectionKey]
 
   return (
@@ -726,7 +742,7 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
               </>}
             </div>
           )}
-          <div className="flex-1 overflow-y-auto space-y-1 pr-1">
+          <div className="flex-1 min-h-0 overflow-y-auto space-y-1 pr-1" data-vmlx-status="model-list">
             {isCollectionLoading ? (
               <p className="text-sm text-muted-foreground py-4 text-center">{t('sessions.download.loadingModels')}</p>
             ) : !searchQuery.trim() && collectionErrors[collectionKey] ? (
