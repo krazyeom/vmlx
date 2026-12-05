@@ -12,6 +12,7 @@ import {
   type ModelFitEvaluation,
 } from '../../../../shared/modelMemoryFit'
 import { normalizeSafeExternalUrl, renderReadmeMarkdownToHtml } from './sanitizeReadmeHtml'
+import { usesPackedJangWeights } from '../../../../shared/hfPackedWeights'
 
 interface HFModel {
   id: string
@@ -102,7 +103,13 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
   const [localModelIds, setLocalModelIds] = useState<Set<string>>(new Set())
 
   // Split layout: selected model for right-side README panel
-  const [selectedModel, setSelectedModel] = useState<HFModel | null>(null)
+  const [selectedModelRow, setSelectedModel] = useState<HFModel | null>(null)
+  const [packedSizes, setPackedSizes] = useState<Record<string, string>>({})
+  const withVerifiedSize = (model: HFModel): HFModel => usesPackedJangWeights(model.id)
+    // README and curated requirements are shared between the feed and search.
+    ? { ...model, size: packedSizes[model.id.toLowerCase()], note: undefined }
+    : model
+  const selectedModel = selectedModelRow && withVerifiedSize(selectedModelRow)
   const [selectedReadme, setSelectedReadme] = useState<string | null>(null)
   const [loadingReadme, setLoadingReadme] = useState(false)
   const [readmeCache, setReadmeCache] = useState<Record<string, string>>({})
@@ -415,7 +422,7 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
   }
 
   const activeCollection = collectionModels[collectionKey] || []
-  const displayModels = searchQuery.trim() ? searchResults : activeCollection
+  const displayModels = (searchQuery.trim() ? searchResults : activeCollection).map(withVerifiedSize)
   const filteredDisplayModels = filterCompatibleOnly && macSpecs
     ? displayModels.filter(m => evaluateModelFit(m, macSpecs, readmeCache[m.id], t).status !== 'too_big')
     : displayModels
@@ -746,6 +753,12 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
                   setSelectedModel(model)
                   setSelectedReadme(null)
                   setLoadingReadme(true)
+                  const sizeKey = model.id.toLowerCase()
+                  if (usesPackedJangWeights(model.id) && !packedSizes[sizeKey]) {
+                    void window.api.models.fetchPackedWeightSize?.(model.id).then(size => {
+                      if (size) setPackedSizes(prev => ({ ...prev, [sizeKey]: size }))
+                    }).catch(() => {})
+                  }
                   window.api.models.fetchReadme(model.id).then(text => {
                     if (request !== readmeRequestRef.current) return
                     setSelectedReadme(text || t('sessions.download.noReadme'))

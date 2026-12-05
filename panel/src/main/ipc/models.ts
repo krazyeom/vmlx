@@ -46,6 +46,7 @@ import { attachChildProcessStreamErrorGuard } from '../childProcessStreamGuards'
 import { isMfluxImageCandidate, mfluxImageSearchParams, verifyMfluxComponentExport } from '../../shared/mfluxImageDiscovery'
 import { getMacHardwareSpecs } from '../macSpecs'
 import { KNOWN_MODEL_MEMORY_REQUIREMENTS } from '../../shared/modelMemoryFit'
+import { packedWeightFileBytes, usesPackedJangWeights } from '../../shared/hfPackedWeights'
 
 /**
  * ms#75: resolve the HuggingFace-compatible base URL for API calls
@@ -2235,7 +2236,7 @@ export function registerModelHandlers(): void {
       lastModified: m.lastModified || m.createdAt,
       tags: m.tags || [],
       pipelineTag: m.pipeline_tag,
-      size: extractModelSize(m),
+      size: usesPackedJangWeights(modelId) ? undefined : extractModelSize(m),
       note: extractModelNote(m),
     };
   }
@@ -2401,6 +2402,18 @@ export function registerModelHandlers(): void {
       return results;
     },
   );
+
+  ipcMain.handle("models:fetchPackedWeightSize", async (_, repoId: string) => {
+    if (!isSafeHfRepoId(repoId) || !usesPackedJangWeights(repoId)) return null;
+    try {
+      const { response } = await fetchHfPath(`/api/models/${repoId}/tree/main`, {}, { timeoutMs: 5000 });
+      if (!response.ok || response.headers.has('link')) return null;
+      const bytes = packedWeightFileBytes(await response.json());
+      return bytes === undefined ? null : formatSize(bytes);
+    } catch {
+      return null;
+    }
+  });
 
   // Fetch model README from HuggingFace
   ipcMain.handle("models:fetchReadme", async (_, repoId: string) => {

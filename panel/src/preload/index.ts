@@ -36,6 +36,7 @@ const api = {
     // HuggingFace search & download
     searchHF: (query: string, sortBy?: string, sortDir?: string, modelType?: string) => ipcRenderer.invoke('models:searchHF', query, sortBy, sortDir, modelType),
     fetchReadme: (repoId: string) => ipcRenderer.invoke('models:fetchReadme', repoId),
+    fetchPackedWeightSize: (repoId: string) => ipcRenderer.invoke('models:fetchPackedWeightSize', repoId),
     getRecommendedModels: () => ipcRenderer.invoke('models:getRecommendedModels'),
     getRecentModels: (author: string, sort: 'createdAt' | 'lastModified') => ipcRenderer.invoke('models:getRecentModels', author, sort),
     getCollectionModels: (slug: string) => ipcRenderer.invoke('models:getCollectionModels', slug),
