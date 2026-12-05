@@ -89,7 +89,8 @@
     "cancel": "取消",
     "noInstallers": "未找到兼容的包管理器(uv 或带 Python 3.10+ 的 pip)。请手动安装:",
     "installUvComment": "# 首先安装 uv(推荐):",
-    "restartHint": "然后重启 vMLX — 它将自动完成设置。"
+    "restartHint": "然后重启 vMLX — 它将自动完成设置。",
+    "useRemoteServer": "使用远程服务器"
   },
   "api": {
     "title": "API 参考",

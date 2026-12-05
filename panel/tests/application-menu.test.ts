@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 const { app, Menu } = vi.hoisted(() => ({
-  app: { name: 'vMLX', emit: vi.fn() },
+  app: { name: 'vMLX', emit: vi.fn(), getVersion: vi.fn(() => '1.6.88'), setAboutPanelOptions: vi.fn() },
   Menu: { buildFromTemplate: vi.fn(x => x), setApplicationMenu: vi.fn() },
 }))
 vi.mock('electron', () => ({ app, Menu }))

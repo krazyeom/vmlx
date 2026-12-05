@@ -89,7 +89,8 @@
     "cancel": "Cancel",
     "noInstallers": "No compatible package manager found (uv or pip with Python 3.10+). Install manually:",
     "installUvComment": "# Install uv first (recommended):",
-    "restartHint": "Then restart vMLX — it will complete setup automatically."
+    "restartHint": "Then restart vMLX — it will complete setup automatically.",
+    "useRemoteServer": "Use Remote Server"
   },
   "api": {
     "title": "API Reference",

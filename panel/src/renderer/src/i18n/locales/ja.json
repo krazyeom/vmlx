@@ -89,7 +89,8 @@
     "cancel": "キャンセル",
     "noInstallers": "互換性のあるパッケージマネージャー（Python 3.10+ の uv または pip）が見つかりません。手動でインストール:",
     "installUvComment": "# まず uv をインストール（推奨）:",
-    "restartHint": "その後 vMLX を再起動してください — 自動的にセットアップが完了します。"
+    "restartHint": "その後 vMLX を再起動してください — 自動的にセットアップが完了します。",
+    "useRemoteServer": "リモートサーバーを使用"
   },
   "api": {
     "title": "API リファレンス",

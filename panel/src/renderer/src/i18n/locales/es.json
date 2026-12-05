@@ -89,7 +89,8 @@
     "cancel": "Cancelar",
     "noInstallers": "No se encontró un gestor de paquetes compatible (uv o pip con Python 3.10+). Instálelo manualmente:",
     "installUvComment": "# Primero instale uv (recomendado):",
-    "restartHint": "Luego reinicie vMLX — completará la configuración automáticamente."
+    "restartHint": "Luego reinicie vMLX — completará la configuración automáticamente.",
+    "useRemoteServer": "Usar servidor remoto"
   },
   "api": {
     "title": "Referencia de API",
