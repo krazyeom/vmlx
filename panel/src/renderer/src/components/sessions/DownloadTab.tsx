@@ -12,7 +12,7 @@ import {
   type ModelFitEvaluation,
 } from '../../../../shared/modelMemoryFit'
 import { normalizeSafeExternalUrl, renderReadmeMarkdownToHtml } from './sanitizeReadmeHtml'
-import { usesPackedJangWeights } from '../../../../shared/hfPackedWeights'
+import { needsWeightFileSize } from '../../../../shared/hfPackedWeights'
 
 interface HFModel {
   id: string
@@ -24,6 +24,7 @@ interface HFModel {
   tags: string[]
   pipelineTag?: string
   size?: string
+  requiresWeightFileSize?: boolean
   note?: string
 }
 
@@ -104,11 +105,15 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
 
   // Split layout: selected model for right-side README panel
   const [selectedModelRow, setSelectedModel] = useState<HFModel | null>(null)
-  const [packedSizes, setPackedSizes] = useState<Record<string, string>>({})
-  const withVerifiedSize = (model: HFModel): HFModel => usesPackedJangWeights(model.id)
-    // README and curated requirements are shared between the feed and search.
-    ? { ...model, size: packedSizes[model.id.toLowerCase()], note: undefined }
-    : model
+  const [weightSizes, setWeightSizes] = useState<Record<string, string>>({})
+  const withVerifiedSize = (model: HFModel): HFModel => {
+    const size = weightSizes[model.id.toLowerCase()]
+    if (model.requiresWeightFileSize || needsWeightFileSize(model.id)) {
+      // Use the same README and curated requirements in the feed and search.
+      return { ...model, size, note: undefined }
+    }
+    return size ? { ...model, size } : model
+  }
   const selectedModel = selectedModelRow && withVerifiedSize(selectedModelRow)
   const [selectedReadme, setSelectedReadme] = useState<string | null>(null)
   const [loadingReadme, setLoadingReadme] = useState(false)
@@ -754,9 +759,9 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
                   setSelectedReadme(null)
                   setLoadingReadme(true)
                   const sizeKey = model.id.toLowerCase()
-                  if (usesPackedJangWeights(model.id) && !packedSizes[sizeKey]) {
-                    void window.api.models.fetchPackedWeightSize?.(model.id).then(size => {
-                      if (size) setPackedSizes(prev => ({ ...prev, [sizeKey]: size }))
+                  if (modelType === 'text' && !weightSizes[sizeKey]) {
+                    void window.api.models.fetchModelWeightSize?.(model.id).then(size => {
+                      if (size) setWeightSizes(prev => ({ ...prev, [sizeKey]: size }))
                     }).catch(() => {})
                   }
                   window.api.models.fetchReadme(model.id).then(text => {

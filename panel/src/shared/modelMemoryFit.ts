@@ -4,7 +4,7 @@
  * for the user's specific Mac Apple Silicon unified memory configuration.
  */
 
-import { usesPackedJangWeights } from './hfPackedWeights'
+import { needsWeightFileSize } from './hfPackedWeights'
 
 export interface MacHardwareSpecs {
   chipName: string;          // e.g. "Apple M5 Pro", "Apple M1", "Apple M3 Max"
@@ -307,6 +307,7 @@ export function evaluateModelFit(
   model: {
     id: string;
     size?: string;
+    requiresWeightFileSize?: boolean;
     note?: string;
     tags?: string[];
   },
@@ -410,7 +411,7 @@ export function evaluateModelFit(
   let estimatedWeightsGb = sizeGb;
 
   // Fallback to parameter & quantization heuristic if size is missing or looks suspicious (e.g. > 1000 GB)
-  if ((!estimatedWeightsGb || estimatedWeightsGb > 1000) && !usesPackedJangWeights(model.id)) {
+  if ((!estimatedWeightsGb || estimatedWeightsGb > 1000) && !model.requiresWeightFileSize && !needsWeightFileSize(model.id)) {
     const params = estimateParamCountFromId(model.id);
     if (params) {
       const bits = estimateBitsFromId(model.id);
@@ -477,7 +478,7 @@ export function evaluateModelFit(
  * Extract an estimated numeric memory footprint in GB for a model.
  */
 export function getModelEstimatedMemoryGb(
-  model: { id: string; size?: string; note?: string; tags?: string[] },
+  model: { id: string; size?: string; note?: string; tags?: string[]; requiresWeightFileSize?: boolean },
   _macSpecs?: MacHardwareSpecs | null,
   readmeText?: string | null
 ): number {
@@ -506,7 +507,7 @@ export function getModelEstimatedMemoryGb(
     return Math.round((sizeGb + contextHeadroom) * 10) / 10;
   }
 
-  if (usesPackedJangWeights(model.id)) return 0;
+  if (model.requiresWeightFileSize || needsWeightFileSize(model.id)) return 0;
   const params = estimateParamCountFromId(model.id);
   if (params) {
     const bits = estimateBitsFromId(model.id);

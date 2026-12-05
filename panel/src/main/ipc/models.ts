@@ -46,7 +46,7 @@ import { attachChildProcessStreamErrorGuard } from '../childProcessStreamGuards'
 import { isMfluxImageCandidate, mfluxImageSearchParams, verifyMfluxComponentExport } from '../../shared/mfluxImageDiscovery'
 import { getMacHardwareSpecs } from '../macSpecs'
 import { KNOWN_MODEL_MEMORY_REQUIREMENTS } from '../../shared/modelMemoryFit'
-import { packedWeightFileBytes, usesPackedJangWeights } from '../../shared/hfPackedWeights'
+import { packedWeightFileBytes, needsWeightFileSize } from '../../shared/hfPackedWeights'
 
 /**
  * ms#75: resolve the HuggingFace-compatible base URL for API calls
@@ -2228,6 +2228,7 @@ export function registerModelHandlers(): void {
    *  use createdAt as date fallback, extract author from modelId. */
   function mapHFModel(m: any) {
     const modelId = m.modelId || m.id || "";
+    const requiresWeightFileSize = needsWeightFileSize(modelId, m.safetensors?.parameters);
     return {
       id: modelId,
       author: m.author || modelId.split("/")[0] || "Unknown",
@@ -2236,7 +2237,8 @@ export function registerModelHandlers(): void {
       lastModified: m.lastModified || m.createdAt,
       tags: m.tags || [],
       pipelineTag: m.pipeline_tag,
-      size: usesPackedJangWeights(modelId) ? undefined : extractModelSize(m),
+      size: requiresWeightFileSize ? undefined : extractModelSize(m),
+      requiresWeightFileSize,
       note: extractModelNote(m),
     };
   }
@@ -2395,6 +2397,7 @@ export function registerModelHandlers(): void {
         results.sort((a: any, b: any) => {
           const sizeA = parseSizeBytes(a.size);
           const sizeB = parseSizeBytes(b.size);
+          if (!sizeA || !sizeB) return Number(!sizeA) - Number(!sizeB);
           return sortDir === "asc" ? sizeA - sizeB : sizeB - sizeA;
         });
       }
@@ -2403,8 +2406,8 @@ export function registerModelHandlers(): void {
     },
   );
 
-  ipcMain.handle("models:fetchPackedWeightSize", async (_, repoId: string) => {
-    if (!isSafeHfRepoId(repoId) || !usesPackedJangWeights(repoId)) return null;
+  ipcMain.handle("models:fetchModelWeightSize", async (_, repoId: string) => {
+    if (!isSafeHfRepoId(repoId)) return null;
     try {
       const { response } = await fetchHfPath(`/api/models/${repoId}/tree/main`, {}, { timeoutMs: 5000 });
       if (!response.ok || response.headers.has('link')) return null;

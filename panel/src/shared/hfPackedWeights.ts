@@ -1,7 +1,11 @@
-/** Packed JANG exports can report logical counts instead of stored U32 words. */
-export function usesPackedJangWeights(repoId: string): boolean {
+/** Hub counts can describe logical parameters instead of stored packed words. */
+export function needsWeightFileSize(repoId: string, parameters?: unknown): boolean {
   const name = repoId.slice(repoId.lastIndexOf('/') + 1)
-  return /(?:^|[-_])jang(?:[_-]?\d|tq|h)/i.test(name)
+  const namedQuantization = /(?:^|[-_])(?:jang(?:[_-]?\d|tq|h)|(?:o?q|u?int|(?:mx|nv)?fp|mxq)[2-8](?:$|[-_])|[2-8][-_]?bit(?:$|[-_]))/i
+  if (namedQuantization.test(name)) return true
+  return !!parameters && typeof parameters === 'object' && Object.entries(parameters).some(
+    ([dtype, count]) => /^(?:U|I)32$/.test(dtype) && typeof count === 'number' && count > 0,
+  )
 }
 
 /** Only use complete, standard root weight sets for memory estimates. */
