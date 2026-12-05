@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
-import { Search, Stethoscope, ArrowRightLeft, Eye, Play, HardDrive, RefreshCw } from 'lucide-react'
+import { Search, Stethoscope, ArrowRightLeft, Eye, Play, HardDrive, RefreshCw, Trash2 } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import { compactQuantizationBadgeLabel } from '../../lib/quantizationBadge'
+import { useToast } from '../Toast'
 
 interface LocalModel {
   id: string
@@ -21,9 +22,11 @@ interface ToolsDashboardProps {
 
 export function ToolsDashboard({ onInspect, onDiagnose, onConvert, onServe }: ToolsDashboardProps) {
   const { t } = useTranslation()
+  const { showToast } = useToast()
   const [models, setModels] = useState<LocalModel[]>([])
   const [loading, setLoading] = useState(true)
   const [filter, setFilter] = useState('')
+  const [deleting, setDeleting] = useState(false)
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -45,6 +48,24 @@ export function ToolsDashboard({ onInspect, onDiagnose, onConvert, onServe }: To
 
   useEffect(() => { loadModels() }, [])
 
+  const deleteModel = async (model: LocalModel) => {
+    if (deleting) return
+    const label = model.size ? `${model.name} (${model.size})` : model.name
+    if (!window.confirm(t('sessions.create.deleteModelConfirm', { label, path: model.path }))) return
+    setDeleting(true)
+    try {
+      const result = await window.api.models.deleteLocal(model.path)
+      if (!result.success) throw new Error(result.error || t('chat.interface.toast.unknownError'))
+      if (mountedRef.current) setModels(current => current.filter(item => item.path !== model.path))
+      window.dispatchEvent(new CustomEvent('vmlx:models-changed'))
+      await loadModels()
+    } catch (error) {
+      showToast('error', t('sessions.create.deleteFailed', { error: (error as Error).message }))
+    } finally {
+      if (mountedRef.current) setDeleting(false)
+    }
+  }
+
   const mlxModels = models.filter(m =>
     m.format === 'mlx' && (
       m.name.toLowerCase().includes(filter.toLowerCase()) ||
@@ -65,6 +86,7 @@ export function ToolsDashboard({ onInspect, onDiagnose, onConvert, onServe }: To
           </div>
           <button
             onClick={loadModels}
+            disabled={loading || deleting}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground border border-border rounded-md hover:bg-accent transition-colors"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
@@ -146,6 +168,8 @@ export function ToolsDashboard({ onInspect, onDiagnose, onConvert, onServe }: To
                   onDiagnose={() => onDiagnose(model.path)}
                   onConvert={() => onConvert(model.path)}
                   onServe={() => onServe(model.path)}
+                  onDelete={() => deleteModel(model)}
+                  deleting={deleting}
                 />
               ))}
             </div>
@@ -169,12 +193,14 @@ export function ToolsDashboard({ onInspect, onDiagnose, onConvert, onServe }: To
   )
 }
 
-function ModelCard({ model, onInspect, onDiagnose, onConvert, onServe }: {
+function ModelCard({ model, onInspect, onDiagnose, onConvert, onServe, onDelete, deleting }: {
   model: LocalModel
   onInspect: () => void
   onDiagnose: () => void
   onConvert: () => void
   onServe: () => void
+  onDelete: () => void
+  deleting: boolean
 }) {
   const { t } = useTranslation()
   return (
@@ -208,7 +234,7 @@ function ModelCard({ model, onInspect, onDiagnose, onConvert, onServe }: {
         </div>
       </div>
 
-      <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0 ml-3">
+      <div className="flex items-center gap-1 opacity-60 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex-shrink-0 ml-3">
         <button
           onClick={onInspect}
           className="p-1.5 text-muted-foreground hover:text-foreground rounded hover:bg-background transition-colors"
@@ -236,6 +262,16 @@ function ModelCard({ model, onInspect, onDiagnose, onConvert, onServe }: {
           title={t('tools.dashboard.serveTitle')}
         >
           <Play className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onDelete}
+          disabled={deleting}
+          className="p-1.5 text-muted-foreground hover:text-destructive rounded hover:bg-destructive/10 transition-colors disabled:opacity-40"
+          title={t('sessions.create.deleteModelTitle', { name: model.name })}
+          aria-label={t('sessions.create.deleteModelTitle', { name: model.name })}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
         </button>
       </div>
     </div>

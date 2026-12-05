@@ -2799,15 +2799,15 @@ export function registerModelHandlers(): void {
   //    maxRetries for Windows-style transient locks.
   ipcMain.handle("models:deleteLocal", async (_, modelPath: string) => {
     try {
-      if (!modelPath || typeof modelPath !== "string") {
+      if (typeof modelPath !== "string" || !isAbsolute(modelPath)) {
         return { success: false, error: "invalid path" };
       }
       // Resolve to real path so symlinks can't escape allowed roots
       let real: string;
       try {
         real = await realpath(modelPath);
-      } catch {
-        // Path doesn't exist — treat as already-deleted success
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         return { success: true, deletedPath: modelPath, alreadyGone: true };
       }
 
@@ -2819,10 +2819,11 @@ export function registerModelHandlers(): void {
       for (const p of getUserDirectories("text")) allowed.add(p.replace(/\/+$/, ""));
       for (const p of getUserDirectories("image")) allowed.add(p.replace(/\/+$/, ""));
 
-      const matchedRoot = Array.from(allowed).find(
-        (root) => real === root || real.startsWith(root + "/"),
-      );
-      if (!matchedRoot) {
+      const roots = await Promise.all(Array.from(allowed, root => realpath(root).catch(() => null)));
+      if (roots.includes(real)) {
+        return { success: false, error: `Refusing to delete the root directory '${real}' itself` };
+      }
+      if (!roots.some(root => root && root !== sep && real.startsWith(root + sep))) {
         return {
           success: false,
           error:
@@ -2830,36 +2831,18 @@ export function registerModelHandlers(): void {
             `model directory. Known roots: ${Array.from(allowed).join(", ")}`,
         };
       }
-      // Defensive: never delete a matched root itself (would nuke the
-      // whole model folder tree). The path must be STRICTLY deeper.
-      if (real === matchedRoot) {
-        return {
-          success: false,
-          error: `Refusing to delete the root directory '${real}' itself`,
-        };
+      if (await detectModelFormat(real) === "unknown") {
+        return { success: false, error: `Refusing to delete '${real}' because it is not a model directory` };
       }
 
       // Stop any sessions using this model so we don't rm mid-inference.
-      try {
-        const all = await import("../sessions");
-        const sessionManagerRef = (all as any).sessionManager;
-        if (sessionManagerRef?.listSessions) {
-          const sessions = sessionManagerRef.listSessions();
-          const normalized = real.replace(/\/+$/, "");
-          for (const s of sessions) {
-            const mp = (s.modelPath || "").replace(/\/+$/, "");
-            if (
-              mp === normalized &&
-              (s.status === "running" ||
-                s.status === "loading" ||
-                s.status === "standby")
-            ) {
-              await sessionManagerRef.stopSession(s.id);
-            }
-          }
+      const { sessionManager } = await import("../sessions");
+      for (const session of db.getSessions()) {
+        if (session.type === "remote" || !["running", "loading", "standby"].includes(session.status)) continue;
+        const servingPath = await realpath(session.modelPath).catch(() => null);
+        if (servingPath === real || servingPath?.startsWith(real + sep)) {
+          await sessionManager.stopSession(session.id);
         }
-      } catch (e) {
-        console.warn("[MODELS] session stop on delete (non-fatal):", e);
       }
 
       // Compute freed bytes (best-effort — do NOT block if it fails)
@@ -2870,6 +2853,9 @@ export function registerModelHandlers(): void {
         /* non-fatal */
       }
 
+      if (await realpath(real) !== real) {
+        return { success: false, error: "The model path changed during deletion" };
+      }
       await rm(real, { recursive: true, force: true, maxRetries: 3 });
 
       return { success: true, deletedPath: real, freedBytes };

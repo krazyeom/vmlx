@@ -538,7 +538,19 @@ function ToolsModeContent() {
 
   // Single model scan shared by all sub-panels
   useEffect(() => {
-    window.api.models.scan().then(setScannedModels).catch((err) => console.error('Failed to scan models:', err))
+    let latestScan = 0
+    const scan = () => {
+      const revision = ++latestScan
+      window.api.models.scan().then(models => {
+        if (revision === latestScan) setScannedModels(models)
+      }).catch((err) => console.error('Failed to scan models:', err))
+    }
+    scan()
+    window.addEventListener('vmlx:models-changed', scan)
+    return () => {
+      latestScan++
+      window.removeEventListener('vmlx:models-changed', scan)
+    }
   }, [])
 
   const navigateTo = (panel: 'dashboard' | 'inspector' | 'doctor' | 'converter', modelPath?: string) => {
