@@ -786,6 +786,34 @@ npm run dev                      # Development mode with hot reload
 npx vitest run                   # 1545+ tests
 ```
 
+### Updating this personal fork
+
+This checkout uses `origin` for `jjang-ai/vmlx` and `fork` for
+`krazyeom/vmlx`. From a clean `main` branch:
+
+```bash
+./scripts/update-upstream.sh              # Back up, merge, check, push to fork/main
+./scripts/update-upstream.sh --no-push    # Same checks, keep the result local
+
+# Also build a locally signed app for macOS 26.2+ (Metal Toolchain required)
+VMLX_BUNDLE_MLX_PLATFORM=native ./scripts/update-upstream.sh --build
+```
+
+The script preserves a `backup/pre-upstream-*` branch, merges changes from both
+remotes, checks Python syntax and TypeScript, and runs the app tests. The official
+release-packaging test suite is excluded because it assumes the upstream release
+machine's pinned Git path and Python environment. Build mode additionally runs
+the bundled-Python verifier and verifies the packaged app signature. It uses
+PyPI JANG when a local JANG checkout is unavailable; this is a personal build,
+not a notarized public release. Without `VMLX_BUNDLE_MLX_PLATFORM=native`, build
+mode uses the compatibility MLX target.
+
+Merge conflicts or failed checks stop the script before pushing. Resolve and
+commit any conflicts, then rerun the same command. To cancel an in-progress
+merge, use `git merge --abort`. Pushes are never forced. Build output is
+`panel/release/local/mac-arm64/vMLX.app`; installing it in `/Applications` is a
+separate step so updates do not interrupt active model sessions.
+
 ### Project Structure
 
 ```
