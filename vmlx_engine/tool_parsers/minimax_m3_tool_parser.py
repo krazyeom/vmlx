@@ -125,13 +125,6 @@ def _parse_value(inner: str) -> Any:
     return obj
 
 
-def _args_from_invoke(body: str) -> dict[str, Any]:
-    args: dict[str, Any] = {}
-    for tag, inner in _children(body):
-        args[tag] = _parse_value(inner)
-    return args
-
-
 @ToolParserManager.register_module(["minimax_m3"])
 class MiniMaxM3ToolParser(ToolParser):
     """Tool call parser for MiniMax-M3 (tag-named-parameter XML)."""
@@ -139,6 +132,15 @@ class MiniMaxM3ToolParser(ToolParser):
     NATIVE_MARKERS = ("]<]minimax[>[",)
 
     SUPPORTS_NATIVE_TOOL_FORMAT = True
+    STRICT_NATIVE_TOOL_FORMAT = True
+    SUPPRESS_INVALID_NATIVE_MARKUP = True
+    STREAM_STOPS_AFTER_COMPLETE_CALL = True
+
+    def _safe_invalid_protocol_content(self, text: str) -> str:
+        cleaned = self._strip_noise(text)
+        # Preserve preceding prose, never promote malformed control or a
+        # model-authored result after it into an executable call or answer.
+        return re.split(r"</?(?:tool_call|invoke)\b", cleaned, maxsplit=1)[0].strip()
 
     def _strip_noise(self, text: str) -> str:
         text = text.replace(NS_TOKEN, "")
@@ -146,13 +148,21 @@ class MiniMaxM3ToolParser(ToolParser):
         text = _MM_THINK_RE.sub("", text)
         return text
 
-    def _invokes_to_calls(self, search_space: str) -> list[dict[str, Any]]:
+    def _invokes_to_calls(
+        self, search_space: str, request: dict[str, Any] | None
+    ) -> list[dict[str, Any]]:
         calls: list[dict[str, Any]] = []
         for m in _INVOKE_RE.finditer(search_space):
             name = (m.group(1) or m.group(2) or m.group(3) or "").strip()
             if not name:
                 continue
-            args = _args_from_invoke(m.group(4))
+            properties = self._argument_properties(request, name)
+            args = {
+                tag: inner
+                if self._schema_is_string_or_null(properties.get(tag))
+                else _parse_value(inner)
+                for tag, inner in _children(m.group(4))
+            }
             calls.append(
                 {
                     "id": generate_tool_id(),
@@ -169,7 +179,8 @@ class MiniMaxM3ToolParser(ToolParser):
 
         if "<invoke" not in cleaned:
             return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=cleaned
+                tools_called=False, tool_calls=[],
+                content=self._safe_invalid_protocol_content(model_output),
             )
 
         blocks = _TOOLCALL_RE.findall(cleaned)
@@ -180,15 +191,18 @@ class MiniMaxM3ToolParser(ToolParser):
             open_blocks = _TOOLCALL_OPEN_RE.findall(cleaned)
             search_space = "\n".join(open_blocks) if open_blocks else cleaned
 
-        tool_calls = self._invokes_to_calls(search_space)
+        tool_calls = self._invokes_to_calls(search_space, request)
         if not tool_calls:
             return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=cleaned
+                tools_called=False, tool_calls=[],
+                content=self._safe_invalid_protocol_content(model_output),
             )
 
-        # Content = everything outside the tool_call wrapper.
+        # A native call hands control to the client. Text generated after
+        # its wrapper cannot be a result from the tool the client has yet to
+        # execute, including when the whole turn arrives in one final delta.
         if blocks:
-            content = _TOOLCALL_RE.sub("", cleaned).strip()
+            content = cleaned[:_TOOLCALL_RE.search(cleaned).start()].strip()
         else:
             content = re.sub(r"<tool_call>.*$", "", cleaned, flags=re.DOTALL).strip()
             content = _INVOKE_RE.sub("", content).strip()
@@ -197,6 +211,47 @@ class MiniMaxM3ToolParser(ToolParser):
             tool_calls=tool_calls,
             content=content or None,
         )
+
+    def _stream_tool_call_stop_end(self, buffered_text: str) -> int | None:
+        """Locate a closed native turn without cutting an opening sibling call."""
+        matches = list(_TOOLCALL_RE.finditer(buffered_text))
+        if not matches or buffered_text.count("<tool_call>") != len(matches):
+            return None
+        end = matches[-1].end()
+        tail = buffered_text[end:]
+        for marker in (NS_TOKEN, "<tool_call>", "<invoke"):
+            if marker in tail or any(
+                tail.endswith(marker[:n]) for n in range(1, len(marker))
+            ):
+                return None
+        candidate = self._strip_noise(buffered_text[:end])
+        invokes = list(_INVOKE_RE.finditer(candidate))
+        if not invokes or candidate.count("<invoke") != len(invokes):
+            return None
+        request = getattr(self, "_stream_stop_request", None)
+        calls = self._invokes_to_calls(candidate, request)
+        if request is not None:
+            from vmlx_engine.api.tool_calling import validate_json_schema
+
+            names = self._request_tool_names(request)
+            for call in calls:
+                if call["name"] not in names:
+                    return None
+                schema = self._function_schema_for_tool(request, call["name"])
+                if schema is not None:
+                    valid, _error = validate_json_schema(
+                        json.loads(call["arguments"]), schema
+                    )
+                    if not valid:
+                        return None
+        return end if calls else None
+
+    def stream_tool_calls_complete(self, buffered_text: str) -> bool:
+        return self._stream_tool_call_stop_end(buffered_text) is not None
+
+    def stream_tool_call_stop_truncate(self, buffered_text: str) -> str:
+        end = self._stream_tool_call_stop_end(buffered_text)
+        return buffered_text if end is None else buffered_text[:end]
 
     def extract_tool_calls_streaming(
         self,

@@ -449,12 +449,56 @@ SCOPED_DSV41_RECEIPTS = {
     "ARTIFACT_FORMAT", "PARSER", "REASONING", "GENERATION", "TOOL_CALL",
     "FAMILY_DETECTION", "JANG_COMPAT", "QUALITY_LIMITS",
 }
+SCOPED_CHECKPOINT_SCHEMA = "vmlx-scoped-prepackage-v6"
+SCOPED_CHECKPOINT_MODELS = {"deepseek-v41-affine", "deepseek-v41-janght", "minimax-m31-janght"}
+SCOPED_CHECKPOINT_RECEIPTS = SCOPED_DSV41_RECEIPTS | {
+    "DSPARK_DEFAULTS", "DSPARK_CACHE", "DSPARK_API", "DSPARK_NONREGRESSION",
+    "API_SURFACE", "PANEL_SETTINGS", "CACHE_ARCHITECTURE", "OUTPUT_CONTEXT", "QUOTA",
+}
+SCOPED_RIPPLE_SCHEMA = "vmlx-scoped-prepackage-v7"
+SCOPED_RIPPLE_MODELS = {"ripple65b-jangh2", "ripple65b-jang4d"}
+SCOPED_RIPPLE_RECEIPTS = SCOPED_DSV41_RECEIPTS | SCOPED_DFLASH_RECEIPTS
+
+SCOPED_INKLING_SCHEMA = "vmlx-scoped-prepackage-v8"
+SCOPED_INKLING_MODELS = {
+    "inkling2-mini-nvfp4", "inkling2-mini-jangh2",
+    "flash-next-native-mtp", "qwen27b-dflash2-jangh2",
+    "minimax-m31-janght", "minicpm4-05b-bf16", "minicpm4-05b-jang6m",
+}
+SCOPED_V1686_SCHEMA = "vmlx-scoped-prepackage-v9"
+SCOPED_V1686_MODELS = {
+    "bonsai25-27b-ternary-jang", "holo4-27b-jangh2",
+    "inkling2-mini-janght42", "ernie55-flash-janght24",
+}
+SCOPED_V1687_SCHEMA = "vmlx-scoped-prepackage-v10"
+SCOPED_V1687_MODELS = SCOPED_V1686_MODELS | {"hy4-flash-mxfp4"}
+SCOPED_V1688_SCHEMA = "vmlx-scoped-prepackage-v11"
+SCOPED_V1688_MODELS = SCOPED_V1687_MODELS | {
+    "hy4-janght24",
+    "lfm25-8b-mxfp8-fp8kv",
+    "qwen38-flash-next-vl-mtp",
+}
+# Keep the checkpoint's native runtime, transport, UI and resource owners explicit.
+# The wider DFlash/MTP campaign remains available as v5.
+SCOPED_RUNTIME_SCHEMA = "vmlx-scoped-prepackage-v5"
+SCOPED_RUNTIME_MODELS = {
+    "minimax-m31-janght", "deepseek-v41-affine", "deepseek-v41-janght",
+    "glm5-dflash2", "flash-next-native-mtp", "qwen27b-dflash2-affine4d",
+    "mimo-v26-dflash2", "ornith-native-mtp-dflash2",
+}
 SCOPED_REQUIRED_RECEIPTS = {
     "PROVENANCE", "SETTINGS", "CACHE_API", "MEDIA_UI", "QUOTA", "REGRESSION",
     "NATIVE_MTP", "API_CACHE", "API_SURFACE", "MCP", "JANG_COMPAT",
     "REASONING", "GENERATION", "OUTPUT_CONTEXT", "TOOL_CALL", "TOOL_SECURITY",
     "PANEL_SETTINGS", "ARTIFACT_FORMAT", "PARSER", "CACHE_ARCHITECTURE",
     "FAMILY_DETECTION", "VL_MEDIA",
+}
+SCOPED_INKLING_RECEIPTS = SCOPED_REQUIRED_RECEIPTS | SCOPED_DFLASH_RECEIPTS | {
+    "DSPARK_DEFAULTS", "DSPARK_CACHE", "DSPARK_API", "DSPARK_NONREGRESSION",
+    "QUALITY_LIMITS",
+}
+SCOPED_V1686_RECEIPTS = SCOPED_REQUIRED_RECEIPTS | {
+    "DSPARK_DEFAULTS", "DSPARK_CACHE", "DSPARK_API", "DSPARK_NONREGRESSION",
 }
 SCOPED_HISTORICAL_EXCLUSIONS = {
     "historical-qwen36-physical-artifacts", "historical-zaya-physical-artifacts",
@@ -464,6 +508,39 @@ SCOPED_PENDING_STAGES = [
     "both_flavor_packaged_integrity", "signing_notarization_stapling",
     "installed_electron_and_api", "publication_and_readback",
 ]
+
+
+def _validate_runtime_scope(scope: dict, bound_file, required_models=None, *, allow_chat_sse=False) -> None:
+    """Bind each active format's retained paired turns; unresolved rows fail closed."""
+    models = scope.get("model_evidence")
+    required_models = SCOPED_RUNTIME_MODELS if required_models is None else required_models
+    if not isinstance(models, dict) or set(models) != required_models:
+        raise ValueError("runtime scope requires every active model/format")
+    for name, row in models.items():
+        if row.get("status") != "PASS" or row.get("active_gaps") != []:
+            raise ValueError(f"{name}: unresolved model acceptance")
+        for field, size in (("source_commit", 40), ("bundle_config_sha256", 64)):
+            if not re.fullmatch(r"[0-9a-f]{%d}" % size, row.get(field, "")):
+                raise ValueError(f"{name}: missing {field}")
+        for field in ("runtime_identity", "review", "retention_decision", "modalities"):
+            bound_file(row.get(field))
+        turns = row.get("turns")
+        if not isinstance(turns, list) or len(turns) < 3:
+            raise ValueError(f"{name}: three paired turns required")
+        for turn in turns:
+            if turn.get("status") != "PASS":
+                raise ValueError(f"{name}: failed or unreviewed turn")
+            visual = bound_file(turn.get("visual")).read_bytes()
+            if not visual.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                raise ValueError(f"{name}: turn requires visual image bytes")
+            api = bound_file(turn.get("api")).read_bytes()
+            if not (
+                _is_completed_responses_stream(api)
+                or _is_captured_chat_event_stream(api)
+                or (allow_chat_sse and _is_completed_chat_stream(api))
+            ):
+                raise ValueError(f"{name}: turn requires completed raw API stream")
+            bound_file(turn.get("review"))
 
 
 def _is_captured_chat_event_stream(raw: bytes) -> bool:
@@ -489,6 +566,35 @@ def _is_captured_chat_event_stream(raw: bytes) -> bool:
             terminal |= any(choice.get("finish_reason") is not None for choice in choices)
         return terminal
     except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def _is_completed_chat_stream(raw: bytes) -> bool:
+    """Recognize the complete original Chat SSE wire body."""
+    data = [line[6:].strip() for line in raw.splitlines() if line.startswith(b"data: ")]
+    if len(data) < 3 or data[-1] != b"[DONE]":
+        return False
+    try:
+        events = [json.loads(line) for line in data[:-1]]
+        response_id = events[0].get("id")
+        if not response_id or any(
+            item.get("id") != response_id or item.get("object") != "chat.completion.chunk"
+            or not isinstance(item.get("choices"), list)
+            for item in events
+        ):
+            return False
+        choices = [choice for item in events for choice in item["choices"]]
+        return (
+            sum(choice.get("finish_reason") is not None for choice in choices) == 1
+            and choices[-1].get("finish_reason") is not None
+            and any(
+                any(choice.get("delta", {}).get(field) for field in (
+                    "content", "reasoning_content", "tool_calls",
+                ))
+                for choice in choices
+            )
+        )
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
         return False
 
 
@@ -572,9 +678,21 @@ def validate_scoped_prepackage(
         data = json.loads(raw)
         result["receipt_sha256"] = hashlib.sha256(raw).hexdigest()
         evidence_root = path.resolve().parent
-        if not isinstance(data, dict) or data.get("schema") not in {SCOPED_PREPACKAGE_SCHEMA, SCOPED_DFLASH_SCHEMA, SCOPED_DSPARK_SCHEMA, SCOPED_DSV41_SCHEMA}:
+        if not isinstance(data, dict) or data.get("schema") not in {
+            SCOPED_PREPACKAGE_SCHEMA, SCOPED_DFLASH_SCHEMA, SCOPED_DSPARK_SCHEMA,
+            SCOPED_DSV41_SCHEMA, SCOPED_RUNTIME_SCHEMA, SCOPED_CHECKPOINT_SCHEMA,
+            SCOPED_RIPPLE_SCHEMA, SCOPED_INKLING_SCHEMA, SCOPED_V1686_SCHEMA,
+            SCOPED_V1687_SCHEMA, SCOPED_V1688_SCHEMA,
+        }:
             raise ValueError("unsupported scoped prepackage schema")
         dsv41 = data["schema"] == SCOPED_DSV41_SCHEMA
+        checkpoint = data["schema"] == SCOPED_CHECKPOINT_SCHEMA
+        ripple = data["schema"] == SCOPED_RIPPLE_SCHEMA
+        inkling = data["schema"] == SCOPED_INKLING_SCHEMA
+        v1686 = data["schema"] == SCOPED_V1686_SCHEMA
+        v1687 = data["schema"] == SCOPED_V1687_SCHEMA
+        v1688 = data["schema"] == SCOPED_V1688_SCHEMA
+        runtime = data["schema"] == SCOPED_RUNTIME_SCHEMA or checkpoint or ripple or inkling or v1686 or v1687 or v1688
         dspark = data["schema"] == SCOPED_DSPARK_SCHEMA
         expanded = dspark or data["schema"] == SCOPED_DFLASH_SCHEMA
         required_models = SCOPED_DSPARK_MODELS if dspark else (SCOPED_DFLASH_MODELS if expanded else SCOPED_MODELS)
@@ -583,6 +701,20 @@ def validate_scoped_prepackage(
             required_receipts |= SCOPED_DSPARK_RECEIPTS
         if dsv41:
             required_models, required_receipts = SCOPED_DSV41_MODELS, SCOPED_DSV41_RECEIPTS
+        if runtime:
+            required_models = SCOPED_CHECKPOINT_MODELS if checkpoint else SCOPED_RUNTIME_MODELS
+            required_receipts = (SCOPED_CHECKPOINT_RECEIPTS if checkpoint else
+                                 SCOPED_REQUIRED_RECEIPTS | SCOPED_DFLASH_RECEIPTS | SCOPED_DSPARK_RECEIPTS)
+        if ripple:
+            required_models, required_receipts = SCOPED_RIPPLE_MODELS, SCOPED_RIPPLE_RECEIPTS
+        if inkling:
+            required_models, required_receipts = SCOPED_INKLING_MODELS, SCOPED_INKLING_RECEIPTS
+        if v1686:
+            required_models, required_receipts = SCOPED_V1686_MODELS, SCOPED_V1686_RECEIPTS
+        if v1687:
+            required_models, required_receipts = SCOPED_V1687_MODELS, SCOPED_V1686_RECEIPTS
+        if v1688:
+            required_models, required_receipts = SCOPED_V1688_MODELS, SCOPED_V1686_RECEIPTS
         if data.get("phase") != "prepackage" or data.get("version") != expected_version:
             raise ValueError("scoped phase/version mismatch")
         if set(data.get("models", [])) != required_models:
@@ -622,11 +754,20 @@ def validate_scoped_prepackage(
         if dsv41:
             result["quality_limits"] = _validate_dsv41_scope(scope, bound_file)
             result["retained_stream_capture_limits"] = scope["retained_stream_capture_limits"]
+        if runtime:
+            _validate_runtime_scope(scope, bound_file, required_models, allow_chat_sse=(inkling or v1686 or v1687 or v1688))
+        if checkpoint:
+            if scope.get("checkpoint_focus") != "deepseek-minimax-text-tools-cache-adaptive":
+                raise ValueError("checkpoint requires explicit text/tool/cache/adaptive scope")
+            if not scope.get("media_quality_authority"):
+                raise ValueError("checkpoint media limits require explicit user authority")
+            if scope.get("text_tool_gaps") != []:
+                raise ValueError("checkpoint has unresolved text/tool acceptance gaps")
         exclusions = data.get("exclusions")
         if not isinstance(exclusions, list):
             raise ValueError("historical exclusions must be explicit")
         for item in exclusions:
-            if (expanded and item.get("id") == "dflash2-27b-implementation"):
+            if ((expanded or runtime) and item.get("id") == "dflash2-27b-implementation"):
                 raise ValueError("active DFlash2 acceptance cannot be excluded")
             if (item.get("id") not in SCOPED_HISTORICAL_EXCLUSIONS
                     or item.get("status") != "unproven_outside_scope"
@@ -704,7 +845,7 @@ def validate_scoped_prepackage(
                            for d in proof["visual"]):
                     raise ValueError(f"{owner}: visual proof requires actual image bytes")
                 if not any(b"data:" in (raw := verified_files[d].read_bytes())
-                           or (expanded and _is_captured_chat_event_stream(raw))
+                           or ((expanded or runtime) and _is_captured_chat_event_stream(raw))
                            for d in proof["api"]):
                     raise ValueError(f"{owner}: API proof requires raw streaming capture")
             for failure in entry.get("resolved_failures", []):

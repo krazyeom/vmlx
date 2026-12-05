@@ -487,6 +487,7 @@ _MLLM_MEDIA_PREFIX_CACHE_DEFAULT_FAMILIES = frozenset(
         "step3p7",
         "dots3_note",
         "minicpmv4_7",
+        "bailing_moe_v3_vl",
     }
 )
 
@@ -5176,9 +5177,9 @@ def _native_mtp_decision_bundle(
 ) -> Tuple[mx.array, int]:
     """Build one small device array carrying the whole verify decision.
 
-    Recreates the shape of MTPLX's decode loop, which submits the verify and
-    then reads back a single tiny "decision bundle" holding the sampled tokens,
-    the drafts, and the accept flags -- the comparison happens ON DEVICE.
+    The verify is submitted and then a single tiny "decision bundle" is read
+    back holding the sampled tokens, the drafts, and the accept flags -- the
+    comparison happens ON DEVICE.
 
     vMLX instead pulled the sampled ids to the host with ``.tolist()``, pulled
     the draft ids back in a SECOND blocking eval, and then compared them in
@@ -5315,6 +5316,11 @@ def _native_mtp_rollback_to_confirmed_impl(
     for layer in cache:
         if layer is None:
             continue
+        if callable(getattr(layer, "rollback_speculative", None)):
+            can_rb = getattr(layer, "can_rollback_speculative", None)
+            if callable(can_rb) and not can_rb(reject_tokens):
+                return False
+            continue
         has_point = (getattr(layer, "rollback_state", None) is not None
                      or getattr(layer, "rollback_to", None) is not None)
         if has_point:
@@ -5328,6 +5334,11 @@ def _native_mtp_rollback_to_confirmed_impl(
     kv_to_trim = []
     for layer in cache:
         if layer is None:
+            continue
+        partial_rb = getattr(layer, "rollback_speculative", None)
+        if callable(partial_rb):
+            if not partial_rb(reject_tokens):
+                return False
             continue
         rollback = getattr(layer, "rollback_state", None)
         rollback_to = getattr(layer, "rollback_to", None)
@@ -5470,7 +5481,7 @@ def _native_mtp_accepted_count(
     """Count leading accepted drafts for one MTP verify cycle.
 
     Delegates to the shared rule so this path and the text path
-    (``patches/mlx_lm_mtp/batch_generator.py``) can never disagree about how a
+    (``text_mtp/lane.py``) can never disagree about how a
     draft is accepted — that divergence is what forced ``--is-mllm`` bundles to
     pin temperature to 0 while text bundles ran fine at any temperature.
     """
@@ -5572,6 +5583,19 @@ _NATIVE_MTP_D1_UNFENCED_MODEL_TYPES = frozenset(
         "qwen3_5_vl",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
+        "qwen3_6",
+        "qwen3_6_text",
+        "qwen3_6_vl",
+        "qwen3_6_moe",
+        "qwen3_6_moe_text",
+        "qwen3_8",
+        "qwen3_8_text",
+        "qwen3_8_vl",
+        "qwen3_8_moe",
+        "qwen3_8_moe_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_exp_vl",
     }
 )
 
@@ -5946,6 +5970,18 @@ def _append_prefill_cache_materialization_items(
     # Those arrays can own large backing buffers even after cache replacement.
     if cache_obj is None:
         return
+    if getattr(cache_obj, "is_fp8_kv", False):
+        items.extend(
+            arr
+            for arr in (
+                getattr(cache_obj, "k_u8", None),
+                getattr(cache_obj, "k_scales", None),
+                getattr(cache_obj, "v_u8", None),
+                getattr(cache_obj, "v_scales", None),
+            )
+            if arr is not None
+        )
+        return
     keys = getattr(cache_obj, "keys", None)
     values = getattr(cache_obj, "values", None)
     if keys is not None or values is not None:
@@ -5994,6 +6030,9 @@ def _materialize_prefill_cache_state(cache: Optional[List[Any]]) -> None:
 
 def _native_mtp_clear_rollback(cache: List[Any]) -> None:
     for layer in cache:
+        commit_spec = getattr(layer, "commit_speculative", None)
+        if callable(commit_spec):
+            commit_spec()
         if hasattr(layer, "rollback_state") and layer.rollback_state is not None:
             layer.rollback_state = None
         if getattr(layer, "rollback_to", None) is not None:
@@ -6078,6 +6117,13 @@ def _native_mtp_should_snapshot_layer(layer: Any, advance_len: int = 0) -> bool:
             not_compressed = int(getattr(layer, "_compressed_tokens", 0) or 0) == 0
             offset = int(getattr(layer, "offset", 0) or 0)
             if threshold > 0 and not_compressed and offset + advance_len >= threshold:
+                return True
+        except (TypeError, ValueError):
+            return True
+    max_sz = getattr(layer, "max_size", None)
+    if max_sz is not None and advance_len > 0:
+        try:
+            if int(getattr(layer, "offset", 0) or 0) + advance_len > int(max_sz):
                 return True
         except (TypeError, ValueError):
             return True
@@ -6811,7 +6857,16 @@ _NATIVE_MTP_CYCLE_TRACE = os.environ.get("VMLX_NATIVE_MTP_CYCLE_TRACE", "").stri
 
 # Model types whose unseen profiles seed at the configured depth (live AR/D1/D2/D3 receipts; see below).
 _NATIVE_MTP_MEASURED_COLD_START_TYPES = frozenset(
-    {"qwen4_exp", "nemotron_h", "nemotron_h_v2", "qwen3_5_moe", "qwen3_5_moe_text"}
+    {
+        "qwen4_exp",
+        "nemotron_h",
+        "nemotron_h_v2",
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "bailing_moe_v3_vl",
+    }
 )
 
 
@@ -7088,7 +7143,10 @@ def _native_mtp_maybe_ar_safety_fallback(
         state.ladder_depth = max(1, int(state.depth_ceiling or state.depth or 1))
     probing = bool(state.probe)
     promoting = bool(state.promote_probe)
-    primed = str(state.stats.prompt_prime_source or "unprimed") != "unprimed"
+    primed = (
+        str(state.stats.prompt_prime_source or "unprimed") != "unprimed"
+        or cycles >= 8
+    )
     depth_now = int(state.depth or 1)
 
     # Promotion: try the adjacent higher rung against the measured origin
@@ -8157,6 +8215,11 @@ class MLLMBatchResponse:
     # scheduler also derives usage.prompt_tokens from its length and
     # shortening it would misreport the request to the user.
     clean_store_token_ids: Optional[List[int]] = None
+    # Generation-end cache + token sequence (prompt + gen_prefix + generated
+    # tokens) for default per-tool-call terminal-wait SSD persistence.
+    generation_end_cache: Optional[Callable[[], List[Any]]] = None
+    generation_end_token_ids: Optional[List[int]] = None
+    last_block_aligned_ssm: Optional[Tuple[int, List[Any]]] = None
     # Optional human-readable error message attached when finish_reason="error".
     # Scheduler and server.py lift this into an HTTP error response so users
     # can see the actual mlx / mlx_vlm traceback instead of an empty 200.
@@ -8167,6 +8230,7 @@ class MLLMBatchResponse:
     error_source: Optional[str] = None
 
     prefill_usage: Optional[Dict[str, Any]] = None
+    spec_stats: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -8428,7 +8492,7 @@ def _merge_caches(caches: List[List[Any]]) -> List[Any]:
     except ImportError:
         _CacheList = None
     try:
-        from mlx_lm.generate import BatchRotatingKVCache
+        from mlx_lm.models.cache import BatchRotatingKVCache
     except ImportError:
         BatchRotatingKVCache = None
     from .models.minimax_m3.cache import (
@@ -8465,6 +8529,10 @@ def _merge_caches(caches: List[List[Any]]) -> List[Any]:
                         kv.offset = qkv.offset
                         dequantized.append(kv)
                 batch_cache.append(BatchKVCache.merge(dequantized))
+            elif type(layer_cache).__name__ == "Fp8KVCache":
+                from .cache.fp8_kv_cache import BatchFp8KVCache
+
+                batch_cache.append(BatchFp8KVCache.merge(layer_caches))
             elif isinstance(layer_cache, RotatingKVCache):
                 if BatchRotatingKVCache is not None:
                     batch_cache.append(BatchRotatingKVCache.merge(layer_caches))
@@ -8493,6 +8561,8 @@ def _merge_caches(caches: List[List[Any]]) -> List[Any]:
                     batch_cache.append(BatchKVCache.merge(converted))
                 else:
                     batch_cache.append(BatchKVCache.merge(layer_caches))
+            elif type(layer_cache).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+                batch_cache.append(type(layer_cache).merge(layer_caches))
             elif isinstance(layer_cache, (_MambaCache, ArraysCache)):
                 from .utils.mamba_cache import BatchMambaCache
                 batch_cache.append(BatchMambaCache.merge(layer_caches))
@@ -8550,7 +8620,7 @@ def _ensure_batch_cache(cache: List[Any]) -> List[Any]:
     except ImportError:
         _CacheList = None
     try:
-        from mlx_lm.generate import BatchRotatingKVCache
+        from mlx_lm.models.cache import BatchRotatingKVCache
     except ImportError:
         BatchRotatingKVCache = None
     from .models.minimax_m3.cache import (
@@ -8564,6 +8634,12 @@ def _ensure_batch_cache(cache: List[Any]) -> List[Any]:
             converted.append(c)
         elif isinstance(c, MiniMaxM3SparseCache):
             converted.append(BatchMiniMaxM3SparseCache.merge([c]))
+        elif type(c).__name__ == "BatchFp8KVCache":
+            converted.append(c)
+        elif type(c).__name__ == "Fp8KVCache":
+            from .cache.fp8_kv_cache import BatchFp8KVCache
+
+            converted.append(BatchFp8KVCache.merge([c]))
         elif isinstance(c, BatchKVCache):
             converted.append(c)  # Already batch-aware
         elif QuantizedKVCache is not None and isinstance(c, QuantizedKVCache):
@@ -8594,6 +8670,8 @@ def _ensure_batch_cache(cache: List[Any]) -> List[Any]:
                 converted.append(BatchKVCache.merge([kv]))
             else:
                 converted.append(BatchKVCache.merge([c]))
+        elif type(c).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+            converted.append(type(c).merge([c]))
         elif isinstance(c, ArraysCache):
             from .utils.mamba_cache import BatchMambaCache
             converted.append(BatchMambaCache.merge([c]))
@@ -8997,6 +9075,23 @@ class MLLMBatchGenerator:
             else None
         )
 
+        self._inkling_draft_context_store = None
+        self._inkling_draft_context_bundle = getattr(self.model, "_inkling_native_dspark_bundle", None)
+        if (
+            self._inkling_draft_context_bundle is not None
+            and getattr(self.model, "_inkling_native_dspark", None) is not None
+            and self._ssm_state_cache is not None
+            and self._ssm_state_cache.disk_enabled
+        ):
+            from .dspark.session import open_inkling_draft_context_ssd
+
+            try:
+                self._inkling_draft_context_store = open_inkling_draft_context_ssd(
+                    self._inkling_draft_context_bundle
+                )
+            except (AttributeError, OSError, RuntimeError, ValueError):
+                logger.warning("Inkling draft context SSD unavailable", exc_info=True)
+
         # Async rederive queue for MLLM thinking models. When we capture SSM
         # state post-full-prefill (is_complete=False, gpl-contaminated), we
         # queue a deferred clean-prefill task that runs during idle cycles
@@ -9118,7 +9213,12 @@ class MLLMBatchGenerator:
         self._is_hybrid: bool = _uses_ssm_companion_cache(
             self._hybrid_kv_positions,
             self._hybrid_num_layers,
-            mixed_attention=self._mixed_attention_cache_model,
+            # This model has true convolution state in addition to its
+            # mixed attention. Attention-only mixed-SWA needs no companion.
+            mixed_attention=(
+                self._mixed_attention_cache_model
+                and self._model_type not in {"inkling2", "inkling2_loop"}
+            ),
         )
         _warn_if_hybrid_detection_disabled(
             model=model,
@@ -9280,6 +9380,10 @@ class MLLMBatchGenerator:
         from .native_mtp_prompt_priming import drop_parked_context
 
         drop_parked_context(getattr(self, "language_model", None))
+        draft_context = getattr(self, "_inkling_draft_context_store", None)
+        if draft_context is not None:
+            self._inkling_draft_context_store = None
+            draft_context.close()
         if self._old_wired_limit is not None:
             try:
                 if MLLMBatchGenerator._stream is not None:
@@ -9387,6 +9491,9 @@ class MLLMBatchGenerator:
                 drop_parked_context(
                     getattr(self, "language_model", None), request.request_id
                 )
+                inkling_state = getattr(request, "_inkling_dspark_state", None)
+                if inkling_state is not None:
+                    inkling_state.abort()
                 mtp_state = getattr(request, "_native_mtp_state", None)
                 if mtp_state is None:
                     continue
@@ -10048,6 +10155,11 @@ class MLLMBatchGenerator:
             if _inline_materialize:
                 mx.eval(*_inline_materialize)
             checkpoint_tokens = list(all_tokens[:key_boundary])
+            if (
+                getattr(self, "_model_type", "") in {"inkling2", "inkling2_loop"}
+                and key_boundary == len(all_tokens) - 1
+            ):
+                self._maybe_capture_mixed_swa_boundary(request, cache)
             if key_boundary in (getattr(request, "_periodic_ssm_boundaries", None) or ()):
                 # A periodic checkpoint serves later requests only: store it
                 # now (the SSD writer takes it off the queue in the background)
@@ -10350,7 +10462,52 @@ class MLLMBatchGenerator:
             from copy import copy as _shallow_copy
 
             for layer_idx, layer in enumerate(cache):
-                if type(layer).__name__ != "RotatingKVCache":
+                cname = type(layer).__name__
+                if cname not in ("RotatingKVCache", "RotatingFp8KVCache"):
+                    continue
+                if cname == "RotatingFp8KVCache":
+                    k_u8 = getattr(layer, "k_u8", None)
+                    v_u8 = getattr(layer, "v_u8", None)
+                    k_sc = getattr(layer, "k_scales", None)
+                    v_sc = getattr(layer, "v_scales", None)
+                    if k_u8 is None or v_u8 is None or k_sc is None or v_sc is None:
+                        return False
+                    offset = int(getattr(layer, "offset", 0) or 0)
+                    max_size = int(getattr(layer, "max_size", 0) or 0)
+                    keep = int(getattr(layer, "keep", 0) or 0)
+                    physical = int(getattr(layer, "stored_len", k_u8.shape[2]))
+                    trim = offset - boundary
+                    required = min(boundary, max_size)
+                    if trim < 0 or max_size <= 0 or required <= keep or physical - trim < required:
+                        return False
+                    avail = physical - trim
+                    _resume_block_size = max(
+                        1,
+                        int(getattr(getattr(self, "block_aware_cache", None), "block_size", 64) or 64),
+                    )
+                    retained = min(avail, required + 2 * _resume_block_size)
+                    if retained == avail:
+                        sk, sks = k_u8[..., :avail, :], k_sc[..., :avail]
+                        sv, svs = v_u8[..., :avail, :], v_sc[..., :avail]
+                    elif keep > 0:
+                        recent = retained - keep
+                        if recent <= 0:
+                            return False
+                        sk = mx.concatenate([k_u8[..., :keep, :], k_u8[..., avail - recent : avail, :]], axis=2)
+                        sks = mx.concatenate([k_sc[..., :keep], k_sc[..., avail - recent : avail]], axis=2)
+                        sv = mx.concatenate([v_u8[..., :keep, :], v_u8[..., avail - recent : avail, :]], axis=2)
+                        svs = mx.concatenate([v_sc[..., :keep], v_sc[..., avail - recent : avail]], axis=2)
+                    else:
+                        sk, sks = k_u8[..., avail - retained : avail, :], k_sc[..., avail - retained : avail]
+                        sv, svs = v_u8[..., avail - retained : avail, :], v_sc[..., avail - retained : avail]
+                    sk, sks, sv, svs = mx.contiguous(sk), mx.contiguous(sks), mx.contiguous(sv), mx.contiguous(svs)
+                    materialize.extend((sk, sks, sv, svs))
+                    snap = _shallow_copy(layer)
+                    snap.k_u8, snap.k_scales = sk, sks
+                    snap.v_u8, snap.v_scales = sv, svs
+                    snap.offset = boundary
+                    snap.stored_len = int(sk.shape[2])
+                    snap_map[layer_idx] = snap
                     continue
                 keys = getattr(layer, "keys", None)
                 values = getattr(layer, "values", None)
@@ -10588,6 +10745,14 @@ class MLLMBatchGenerator:
             "1", "true", "True", "yes", "on"
         ):
             return 0
+        if getattr(self, "_model_type", "") in {"inkling2", "inkling2_loop"}:
+            # The cache key excludes the final prompt token, even when the
+            # template supplies no generation suffix. A post-forward snapshot
+            # would already include that token in the convolution history.
+            original = getattr(request, "_original_token_ids", None) or []
+            cached = int(getattr(request, "_cached_tokens", 0) or 0)
+            local_boundary = len(original) - 1 - cached
+            return local_boundary if 0 < local_boundary < seq_len else 0
         gpl = int(getattr(request, "_gen_prompt_len", 0) or 0)
         if gpl <= 0:
             return 0
@@ -10651,7 +10816,13 @@ class MLLMBatchGenerator:
             boundaries.append(required_local)
 
         if clean_boundary > 0:
-            block_boundary = self._ssm_block_aligned_boundary(clean_boundary)
+            if getattr(self, "_model_type", "") in {"inkling2", "inkling2_loop"}:
+                block_boundary = (
+                    self._ssm_block_aligned_boundary(base_len + clean_boundary)
+                    - base_len
+                )
+            else:
+                block_boundary = self._ssm_block_aligned_boundary(clean_boundary)
             if 0 < block_boundary < seq_len:
                 boundaries.append(block_boundary)
             if clean_boundary < seq_len:
@@ -11329,7 +11500,7 @@ class MLLMBatchGenerator:
         # + 1 image = 12 s TTFT, cached 0). The conditioned-tail runner still
         # validates ids/embeddings/positions and falls back to a full prefill.
         return str(getattr(self, "_model_type", "") or "").lower() in {
-            "qwen3_5", "qwen3_5_moe", "qwen4_exp", "minicpmv4_7",
+            "qwen3_5", "qwen3_5_moe", "qwen4_exp", "minicpmv4_7", "bailing_moe_v3_vl",
         }
 
     def _decline_unsupported_hybrid_media_tail(
@@ -16710,7 +16881,89 @@ class MLLMBatchGenerator:
                     _prefill_token_count = _mllm_input_ids_token_count(req.input_ids)
                     req._prefill_usage = None
                     self._prepare_native_mtp_prompt_priming(req)
-                    logits = self._run_vision_encoding(req, cache=req_cache)
+                    head = getattr(self.model, "_inkling_native_dspark", None)
+                    # Ratio verification uses the unfiltered temperature-scaled
+                    # categorical distribution.
+                    ratio_temp = (
+                        req.temperature
+                        if head is not None and req.temperature > 0
+                        and req.top_p in (0.0, 1.0) and not req.top_k and not req.min_p
+                        else None
+                    )
+                    cached_tokens = int(getattr(req, "_cached_tokens", 0) or 0)
+                    # Stable MLX 0.32.4 on M5 Max lost to served AR on both
+                    # orders of the no-cache official NVFP4 sampled control.
+                    # Keep SSD-backed and other runtime lanes eligible.
+                    uncached_stable_nvfp4_ratio = (
+                        ratio_temp is not None
+                        and not cached_tokens
+                        and self._inkling_draft_context_store is None
+                        and mx.__version__ == "0.32.4"
+                        and "nvfp4" in getattr(self.model, "_inkling_loaded_expert_modes", ())
+                        and mx.device_info().get("device_name") == "Apple M5 Max"
+                    )
+                    if (
+                        head is not None and len(requests) == 1 and not force_batch_cache
+                        and not uncached_stable_nvfp4_ratio
+                        and (req.temperature == 0 or req.seed is None)
+                        and req.repetition_penalty in (None, 1.0)
+                        and not (req.frequency_penalty or req.presence_penalty or req.logit_bias)
+                        and not (req.images or req.videos or req.audio)
+                    ):
+                        from .dspark.inkling_serving import InklingServingRun
+                        from .models.inkling2.language import capture_dspark_features
+
+                        sampler = self._make_request_sampler(req)
+
+                        def pick(logits, sampler=sampler):
+                            return _sample_mllm_prefill_logits(logits, sampler)[0].reshape(-1)
+
+                        state = InklingServingRun(
+                            self.model, head, cached_tokens,
+                            pick=pick, ratio_temperature=ratio_temp,
+                            trace_logits=_mimo_v2_token_trace_enabled(),
+                            greedy_confidence=(
+                                req.temperature == 0
+                                and getattr(self.model, "_inkling_native_dspark_source", None) == "indexed"
+                                and getattr(self.language_model.model.layers[0].mlp.switch_mlp, "is_jangh", False)
+                                and mx.__version__ == "0.32.5.dev20261101+360078a8"
+                                and mx.device_info().get("device_name") == "Apple M5 Max"
+                            ),
+                        )
+                        draft_store = self._inkling_draft_context_store
+                        prompt_tokens = getattr(req, "_original_token_ids", None) or input_ids_list[i]
+                        if draft_store is not None and (
+                            getattr(req, "_bypass_prefix_cache", False)
+                            or self._request_has_media_cache_context(req, prompt_tokens)
+                        ):
+                            draft_store = None
+                        if draft_store is not None and 0 < cached_tokens < len(prompt_tokens):
+                            key = self._ssm_state_cache._key(
+                                prompt_tokens, cached_tokens, _ssm_companion_cache_extra_keys(req)
+                            )
+                            state.restore_draft_context(draft_store, key, cached_tokens)
+                        with capture_dspark_features(
+                            self.language_model, state.drafter.target_layer_ids,
+                            state.add_prefill_features,
+                        ):
+                            logits = self._run_vision_encoding(req, cache=req_cache)
+                        if state.prefill_tokens == _prefill_token_count:
+                            req._inkling_dspark_state = state
+                            draft_boundary = getattr(req, "_mixed_swa_boundary", None)
+                            if draft_store is not None and draft_boundary is not None:
+                                boundary = int(draft_boundary[0])
+                                if 0 < boundary < len(prompt_tokens):
+                                    key = self._ssm_state_cache._key(
+                                        prompt_tokens, boundary, _ssm_companion_cache_extra_keys(req)
+                                    )
+                                    state.stage_draft_context(key, boundary)
+                    else:
+                        if uncached_stable_nvfp4_ratio:
+                            logger.info(
+                                "Inkling native DSpark request=%s uses AR for uncached sampled NVFP4 on stable MLX 0.32.4",
+                                req.request_id,
+                            )
+                        logits = self._run_vision_encoding(req, cache=req_cache)
                     _diag_state_point("post-forward", req, req_cache, self._hybrid_kv_positions)
                     from .utils.turboquant_config import turboquant_cache_telemetry
 
@@ -17284,6 +17537,10 @@ class MLLMBatchGenerator:
                             "checkpoint for %s; skipping text-only re-derive",
                             req.request_id,
                         )
+                        continue
+                    if getattr(self, "_model_type", "") in {"inkling2", "inkling2_loop"}:
+                        # A forward over the remaining tail must never overwrite
+                        # an exact restored checkpoint with an advanced state.
                         continue
                     try:
                         kv_set = set(self._hybrid_kv_positions)
@@ -19225,6 +19482,177 @@ class MLLMBatchGenerator:
         state.draft_ids = list(copied)
         state.copy_cycle = True
 
+    def _maybe_capture_decode_block_aligned_ssm(
+        self,
+        request: MLLMBatchRequest,
+        cache: List[Any],
+        *,
+        batch_index: int = 0,
+        verify_depth: int = 0,
+        accepted_drafts: int = 0,
+    ) -> None:
+        """Record rolling 64-token block-aligned SSM state during decode so
+        SSD-only generation-end caches survive process restarts."""
+        if (
+            not getattr(self, "_is_hybrid", False)
+            or getattr(self, "_ssm_state_cache", None) is None
+            or getattr(request, "_bypass_prefix_cache", False)
+        ):
+            return
+        block_size = int(
+            getattr(getattr(self, "_block_aware_cache", None), "block_size", 64)
+            or 64
+        )
+        if block_size <= 0:
+            return
+        kv_positions = getattr(self, "_hybrid_kv_positions", None) or []
+        if not kv_positions:
+            return
+        first_kv = cache[kv_positions[0]] if kv_positions[0] < len(cache) else None
+        if first_kv is None:
+            return
+        raw_off = getattr(first_kv, "offset", None)
+        if hasattr(raw_off, "tolist"):
+            off_list = raw_off.tolist()
+            post_verify_off = int(
+                off_list[batch_index] if isinstance(off_list, list) else off_list
+            )
+        elif isinstance(raw_off, (int, float)):
+            post_verify_off = int(raw_off)
+        else:
+            return
+        prompt_full_len = len(getattr(request, "_original_token_ids", None) or []) + len(
+            getattr(request, "_gen_prefix_tokens", None) or []
+        )
+        if verify_depth > 0:
+            prev_off = post_verify_off - (1 + verify_depth)
+            confirmed_off = prev_off + 1 + max(0, accepted_drafts)
+            if prev_off < 0 or (prev_off // block_size) >= (confirmed_off // block_size):
+                return
+            aligned_pos = (confirmed_off // block_size) * block_size
+            if aligned_pos <= prompt_full_len:
+                return
+            step_idx = aligned_pos - prev_off - 1
+            kv_set = set(kv_positions)
+            ssm_layers: List[Any] = []
+            to_eval: List[Any] = []
+            for layer_idx, layer in enumerate(cache):
+                if layer_idx in kv_set or _companion_exempt_cache(layer):
+                    continue
+                spec_states = getattr(layer, "_speculative_states", None)
+                clone_fn = getattr(type(layer), "clone_from_states", None)
+                if (
+                    spec_states is not None
+                    and callable(clone_fn)
+                    and 0 <= step_idx < len(spec_states)
+                ):
+                    cloned = clone_fn(spec_states[step_idx])
+                    for arr in cloned.cache:
+                        if arr is not None:
+                            to_eval.append(arr)
+                    ssm_layers.append(cloned)
+                else:
+                    return
+            if ssm_layers:
+                if to_eval:
+                    mx.eval(*to_eval)
+                request._last_block_aligned_ssm = (aligned_pos, ssm_layers)  # type: ignore[attr-defined]
+            return
+
+        # Standard 1-token AR step: post_verify_off IS the new committed offset.
+        if post_verify_off <= prompt_full_len or (post_verify_off % block_size) != 0:
+            return
+        kv_set = set(kv_positions)
+        ssm_layers = []
+        to_eval = []
+        from copy import deepcopy
+
+        for layer_idx, layer in enumerate(cache):
+            if layer_idx in kv_set or _companion_exempt_cache(layer):
+                continue
+            single = (
+                layer.extract(batch_index)
+                if hasattr(layer, "extract") and callable(layer.extract)
+                else deepcopy(layer)
+            )
+            if hasattr(single, "cache") and isinstance(single.cache, list):
+                single.cache = [
+                    mx.contiguous(arr) if arr is not None else None
+                    for arr in single.cache
+                ]
+                for arr in single.cache:
+                    if arr is not None:
+                        to_eval.append(arr)
+            ssm_layers.append(single)
+        if ssm_layers:
+            if to_eval:
+                mx.eval(*to_eval)
+            request._last_block_aligned_ssm = (post_verify_off, ssm_layers)  # type: ignore[attr-defined]
+
+    def _snapshot_graceful_stop_terminal_cache(
+        self,
+        request: MLLMBatchRequest,
+        batch: Any,
+        batch_index: int,
+    ) -> None:
+        """Snapshot exact generation-end KV + SSM state before a graceful-stop
+        drain step feeds an unexposed trailing token."""
+        if getattr(request, "_bypass_prefix_cache", False):
+            return
+        if getattr(request, "_graceful_stop_gen_end_snapshot", None) is not None:
+            return
+        try:
+            mtp_state = getattr(request, "_native_mtp_state", None)
+            if mtp_state is not None and len(batch.requests) == 1:
+                self._rewind_native_mtp_terminal_boundary(
+                    request, batch.cache, mtp_state
+                )
+            extracted = batch.extract_cache(batch_index)
+            if not extracted:
+                return
+            from copy import deepcopy
+            from mlx_lm.models.cache import KVCache
+
+            kv_set = set(getattr(self, "_hybrid_kv_positions", None) or [])
+            cloned_layers: List[Any] = []
+            to_eval: List[Any] = []
+            for idx_l, layer in enumerate(extracted):
+                if isinstance(layer, KVCache) and type(layer) is KVCache:
+                    off = int(getattr(layer, "offset", 0) or 0)
+                    kv_copy = KVCache()
+                    if layer.keys is not None and layer.values is not None and off > 0:
+                        kv_copy.keys = mx.contiguous(layer.keys[..., :off, :])
+                        kv_copy.values = mx.contiguous(layer.values[..., :off, :])
+                        kv_copy.offset = off
+                        to_eval.extend((kv_copy.keys, kv_copy.values))
+                    cloned_layers.append(kv_copy)
+                elif idx_l not in kv_set and hasattr(layer, "cache") and isinstance(layer.cache, list):
+                    c_copy = deepcopy(layer)
+                    c_copy.cache = [
+                        mx.contiguous(a) if a is not None else None
+                        for a in c_copy.cache
+                    ]
+                    for a in c_copy.cache:
+                        if a is not None:
+                            to_eval.append(a)
+                    cloned_layers.append(c_copy)
+                else:
+                    return
+            if to_eval:
+                mx.eval(*to_eval)
+            seq = (
+                list(getattr(request, "_original_token_ids", None) or [])
+                + list(getattr(request, "_gen_prefix_tokens", None) or [])
+                + list(getattr(request, "output_tokens", None) or [])
+            )
+            request._graceful_stop_gen_end_snapshot = (cloned_layers, seq)  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.debug(
+                "Graceful-stop generation-end snapshot skipped for %s: %s",
+                getattr(request, "request_id", "?"),
+                exc,
+            )
+
     def _finish_native_mtp_verify_outcome(
         self,
         request: MLLMBatchRequest,
@@ -19245,6 +19673,12 @@ class MLLMBatchGenerator:
         """Commit one verified window (head or copied drafts): queue tokens,
         roll back on rejection, align the head cache and draft the next window.
         ``copy`` only keeps copied windows out of the head's accept/reject counts."""
+        self._maybe_capture_decode_block_aligned_ssm(
+            request,
+            cache,
+            verify_depth=depth,
+            accepted_drafts=accepted,
+        )
         if accepted == depth:
             if not copy:
                 state.stats.accepts += 1
@@ -19434,9 +19868,8 @@ class MLLMBatchGenerator:
             state.stats.mtp_cache_recreated_on_rejects += 1
         else:
             # Retain the head cache across a rejection, matching the text path
-            # (patches/mlx_lm_mtp/batch_generator.py): "The head cache is never
-            # rolled back (loose history by design -- verify guarantees
-            # correctness; the cache only shapes draft quality)."
+            # (text_mtp/lane.py): the head cache keeps loose history -- verify
+            # guarantees correctness; the head cache only shapes draft quality.
             #
             # Recreating it means the head drafts the next token with ZERO
             # history. On predictable text rejections are rare so it never
@@ -19858,6 +20291,7 @@ class MLLMBatchGenerator:
             batch is not None
             and any(
                 getattr(req, "_native_mtp_state", None) is not None
+                or getattr(req, "_inkling_dspark_state", None) is not None
                 for req in batch.requests
             )
         ):
@@ -19917,22 +20351,50 @@ class MLLMBatchGenerator:
         if batch is None:
             return prefill_errors
 
-        if getattr(self, "native_glm_cache", None) is not None:
-            for index, request in enumerate(batch.requests):
-                if getattr(request, "_vmlx_graceful_stop_requested", False):
-                    # The parser has accepted the previously emitted native
-                    # tool call. Preserve that consumed boundary before the
-                    # pending, unexposed next token advances recurrent state.
+        for index, request in enumerate(batch.requests):
+            if getattr(request, "_vmlx_graceful_stop_requested", False):
+                # The parser has accepted the previously emitted native
+                # tool call. Preserve that consumed boundary before the
+                # pending, unexposed next token advances recurrent state.
+                if getattr(self, "native_glm_cache", None) is not None:
                     self._store_glm_native_terminal(request, batch.extract_cache(index))
+                self._snapshot_graceful_stop_terminal_cache(request, batch, index)
 
-        mtp_state = None
+        mtp_state = inkling_state = None
         if len(batch.requests) == 1:
             mtp_state = getattr(batch.requests[0], "_native_mtp_state", None)
-        _next_trace = bool(getattr(self, "_decode_trace", False) and mtp_state is None)
+            inkling_state = getattr(batch.requests[0], "_inkling_dspark_state", None)
+        _next_trace = bool(
+            getattr(self, "_decode_trace", False)
+            and mtp_state is None and inkling_state is None
+        )
         _step_s = 0.0
         _async_s = 0.0
         _materialize_t0 = time.perf_counter() if _next_trace else 0.0
-        if mtp_state is not None:
+        if inkling_state is not None:
+            request = batch.requests[0]
+
+            def forward_stock_ar():
+                batch.y, batch.logprobs = self._step(batch.y[:, None], batch.cache)
+                _submit_decode_token_eval(batch.y, batch.cache)
+
+            try:
+                token, lp = inkling_state.step(
+                    batch, batch.max_tokens[0] - batch.num_tokens[0],
+                    ar_forward=forward_stock_ar,
+                    terminal=bool(getattr(request, "_vmlx_graceful_stop_requested", False)),
+                )
+                y, logprobs = [token], [lp]
+            except Exception as exc:
+                inkling_state.abort()
+                self.active_batch = None
+                logger.exception("Inkling native DSpark failed for %s", request.request_id)
+                return prefill_errors + [MLLMBatchResponse(
+                    uid=batch.uids[0], request_id=request.request_id, token=0,
+                    logprobs=mx.zeros((1,)), finish_reason="error",
+                    error=f"InklingDSparkError: {exc}",
+                )]
+        elif mtp_state is not None:
             try:
                 token, lp = self._next_native_mtp_token(
                     batch.requests[0],
@@ -20090,6 +20552,13 @@ class MLLMBatchGenerator:
                 _async_t0 = time.perf_counter() if _next_trace else 0.0
                 _submit_decode_token_eval(batch.y, batch.cache)
                 _async_s = time.perf_counter() - _async_t0 if _next_trace else 0.0
+                for _ar_idx, _ar_req in enumerate(batch.requests):
+                    if not getattr(_ar_req, "_vmlx_graceful_stop_requested", False):
+                        self._maybe_capture_decode_block_aligned_ssm(
+                            _ar_req,
+                            batch.cache,
+                            batch_index=_ar_idx,
+                        )
                 _materialize_t0 = time.perf_counter() if _next_trace else 0.0
 
         if hasattr(y, "tolist"):
@@ -20142,6 +20611,9 @@ class MLLMBatchGenerator:
             # scheduler surfaced as "1 requests failed permanently", i.e. the
             # whole turn died and every ctx/cached reading came back 0.
             _clean_store_tokens: Optional[List[int]] = None
+            _gen_end_cache_fn: Optional[Callable[[], List[Any]]] = None
+            _gen_end_tokens: Optional[List[int]] = None
+            _last_aligned_ssm: Optional[Tuple[int, List[Any]]] = None
             num_tok += 1
             batch.num_tokens[i] = num_tok
             req.num_tokens = num_tok
@@ -20176,7 +20648,18 @@ class MLLMBatchGenerator:
                 logprobs=logprobs[i],
             )
 
+            spec_stats = None
             if finish_reason is not None:
+                if inkling_state is not None:
+                    inkling_state.finish()
+                    draft_store = self._inkling_draft_context_store
+                    if draft_store is not None:
+                        inkling_state.store_draft_context(draft_store)
+                    spec_stats = inkling_state.report()
+                    logger.info(
+                        "Inkling native DSpark summary request=%s %s",
+                        request_id, spec_stats,
+                    )
                 from .native_mtp_prompt_priming import drop_parked_context
 
                 drop_parked_context(
@@ -20203,7 +20686,8 @@ class MLLMBatchGenerator:
                         for name in (
                             "_native_mtp_state", "_native_mtp_ar_tier",
                             "_media_clean_prefix_cache", "_media_clean_prefix_len",
-                            "_mixed_swa_boundary",
+                            "_mixed_swa_boundary", "_last_block_aligned_ssm",
+                            "_graceful_stop_gen_end_snapshot",
                         ):
                             if hasattr(req, name):
                                 delattr(req, name)
@@ -20286,6 +20770,7 @@ class MLLMBatchGenerator:
                         and not getattr(req, "_vmlx_graceful_stop_requested", False)):
                     self._store_glm_native_terminal(req, batch.extract_cache(i))
                 captured_cache = getattr(req, "_media_clean_prefix_cache", None)
+                finish_cache = None
                 if captured_cache is None:
                     finish_cache = batch.extract_cache(i)
                     dots3_boundary = self._assemble_dots3_media_boundary(
@@ -20296,6 +20781,30 @@ class MLLMBatchGenerator:
                         req._media_clean_prefix_len = _clean_len  # type: ignore[attr-defined]
                     else:
                         captured_cache = finish_cache
+                if finish_reason in ("stop", "length") and not getattr(
+                    req, "_bypass_prefix_cache", False
+                ):
+                    _gs_snap = getattr(req, "_graceful_stop_gen_end_snapshot", None)
+                    req._graceful_stop_gen_end_snapshot = None  # type: ignore[attr-defined]
+                    if _gs_snap is not None:
+                        _gs_cache, _gs_seq = _gs_snap
+                        _gen_end_cache_fn = lambda c=_gs_cache: c
+                        _gen_end_tokens = _gs_seq
+                    else:
+                        _live_gen_cache = (
+                            finish_cache
+                            if finish_cache is not None
+                            else batch.extract_cache(i)
+                        )
+                        if _live_gen_cache is not None:
+                            _gen_end_cache_fn = lambda c=_live_gen_cache: c
+                            _gen_end_tokens = (
+                                list(getattr(req, "_original_token_ids", None) or [])
+                                + list(getattr(req, "_gen_prefix_tokens", None) or [])
+                                + list(getattr(req, "output_tokens", None) or [])
+                            )
+                    _last_aligned_ssm = getattr(req, "_last_block_aligned_ssm", None)
+                req._last_block_aligned_ssm = None  # type: ignore[attr-defined]
                 if captured_cache is not None:
                     # The clean media cache covers a BLOCK-ALIGNED prefix, not
                     # N-1, so the store must be keyed by that prefix + 1 (the
@@ -20357,6 +20866,10 @@ class MLLMBatchGenerator:
                     cache_extra_keys=getattr(req, '_cache_extra_keys', None),
                     gen_prefix_tokens=getattr(req, '_gen_prefix_tokens', None),
                     clean_store_token_ids=_clean_store_tokens,
+                    generation_end_cache=_gen_end_cache_fn,
+                    generation_end_token_ids=_gen_end_tokens,
+                    last_block_aligned_ssm=_last_aligned_ssm,
+                    spec_stats=spec_stats,
                 )
             )
 
@@ -20373,7 +20886,10 @@ class MLLMBatchGenerator:
                     self._drain_tight_memory_allocator("after_batch_finish")
                 else:
                     try:
-                        mx.clear_cache()
+                        # Avoid a synchronous Metal allocator purge between
+                        # back-to-back tool-call turns when cache memory is modest.
+                        if mx.get_cache_memory() >= 2 * 1024 * 1024 * 1024:
+                            mx.clear_cache()
                     except Exception:
                         pass
 

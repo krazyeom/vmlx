@@ -19,7 +19,7 @@ from typing import Any
 
 from ..api.tool_calling import check_and_inject_fallback_tools, convert_tools_for_template
 from ..api.utils import clean_output_text, is_mllm_model
-from ..errors import PromptTooLongError
+from ..errors import MetalResourceExhausted, PromptTooLongError
 from ..mlx_memory import clear_mlx_memory_cache, idle_allocator_release_seconds, release_idle_memory
 from ..utils.terminal_persistence import (
     log_admission_wait,
@@ -190,6 +190,12 @@ class SimpleEngine(BaseEngine):
         self._background_persistence: set[asyncio.Task] = set()
         self._pending_terminal_request_id: str | None = None
 
+    metal_resource_error: str | None = None
+
+    def _check_metal_resources(self):
+        if self.metal_resource_error is not None:
+            raise MetalResourceExhausted(self.metal_resource_error)
+
     def _ensure_model_executor(self) -> ThreadPoolExecutor:
         executor = getattr(self, "_model_executor", None)
         if executor is None:
@@ -220,7 +226,17 @@ class SimpleEngine(BaseEngine):
         """
         loop = asyncio.get_running_loop()
         call = functools.partial(fn, *args, **kwargs)
-        return await loop.run_in_executor(self._ensure_model_executor(), call)
+        try:
+            return await loop.run_in_executor(self._ensure_model_executor(), call)
+        except RuntimeError as exc:
+            message = str(exc)
+            if not message.startswith("[metal::malloc] Resource limit (") or ") exceeded" not in message:
+                raise
+            # HY4 stays unavailable after this failure until its model is reloaded.
+            # Other models may release a request-local allocation on unwind.
+            if self._llm_lyber_lane({}):
+                self.metal_resource_error = message
+            raise MetalResourceExhausted(message) from exc
 
     @property
     def model_name(self) -> str:
@@ -575,6 +591,7 @@ class SimpleEngine(BaseEngine):
             return model
 
         self._model = await self._run_model_call(_construct_and_load)
+        self.metal_resource_error = None
         self._loaded = True
         logger.info(f"SimpleEngine loaded: {self._model_name} (MLLM={self._is_mllm})")
 
@@ -584,7 +601,14 @@ class SimpleEngine(BaseEngine):
             try:
                 cache = raw_model.make_cache()
                 cache_types = {type(c).__name__ for c in cache}
-                kv_only = {"KVCache", "RotatingKVCache", "QuantizedKVCache", "TurboQuantKVCache"}
+                kv_only = {
+                    "KVCache",
+                    "RotatingKVCache",
+                    "QuantizedKVCache",
+                    "TurboQuantKVCache",
+                    "Fp8KVCache",
+                    "RotatingFp8KVCache",
+                }
                 if cache_types and not cache_types.issubset(kv_only):
                     logger.warning(
                         "Hybrid SSM model detected in simple mode — batch SSM "
@@ -706,6 +730,9 @@ class SimpleEngine(BaseEngine):
         glm_runtime = sys.modules.get("vmlx_engine.glm_dflash2")
         if glm_runtime is not None:
             await self._run_model_call(glm_runtime.shutdown_runtime)
+        cache = getattr(self._model, "_hy4_prefix_cache", None)
+        if getattr(cache, "ssd", None) is not None:
+            await self._run_model_call(cache.ssd.close)
         self._model = None
         self._loaded = False
         try:
@@ -743,6 +770,39 @@ class SimpleEngine(BaseEngine):
                 source=source,
             )
 
+    def _llm_dflash2_lane(self, kwargs: dict) -> bool:
+        """A text-only model decoding on the DFlash2 text lane (MLXLanguageModel.dflash2_text_lane)."""
+        if self._is_mllm or self._model is None or not _dflash2_enabled():
+            return False
+        lane = getattr(self._model, "dflash2_text_lane", None)
+        return bool(lane(kwargs)) if callable(lane) else False
+
+    def _llm_lyber_lane(self, kwargs: dict) -> bool:
+        lane = getattr(self._model, "lyber_hy4_text_lane", None)
+        return not self._is_mllm and callable(lane) and lane(kwargs)
+
+    async def _drain(self, stream) -> GenerationOutput:
+        """Non-stream result of a streamed DFlash2 generation: it publishes the terminal and fences the session-cache
+        write exactly as the streamed request does."""
+        final = None
+        async for out in stream:
+            final = out
+        if final is None:
+            return GenerationOutput(text="", finish_reason="stop")
+        raw_text = final.text
+        return GenerationOutput(
+            text=clean_output_text(raw_text),
+            raw_text=raw_text,
+            prompt_tokens=final.prompt_tokens,
+            tokens=getattr(final, "tokens", None) or [],
+            completion_tokens=final.completion_tokens,
+            finish_reason=final.finish_reason,
+            cached_tokens=final.cached_tokens,
+            cache_detail=final.cache_detail,
+            prefill_usage=final.prefill_usage,
+            spec_stats=getattr(final, "spec_stats", None),
+        )
+
     async def generate(
         self,
         prompt: str,
@@ -769,10 +829,15 @@ class SimpleEngine(BaseEngine):
         _gpu_keepalive_touch()  # GPU idle wake penalty after >=1.5 s (utils/gpu_keepalive.py)
         if not self._loaded:
             await self.start()
+        if self._llm_dflash2_lane(kwargs) or self._llm_lyber_lane(kwargs):
+            # Same route as streaming: DFlash2 decode, session cache, published terminal.
+            return await self._drain(self.stream_generate(
+                prompt=prompt, max_tokens=max_tokens, temperature=temperature, top_p=top_p, stop=stop, **kwargs,
+            ))
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and self._is_mllm:
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
         request_seed = kwargs.pop("seed", None)
         max_prompt_tokens = int(kwargs.pop("max_prompt_tokens", 0) or 0)
@@ -783,6 +848,7 @@ class SimpleEngine(BaseEngine):
         )
 
         async with self._generation_lock:
+            self._check_metal_resources()
             _admission_wait = await self._await_prior_terminal_persistence(None)
             if request_seed is not None:
                 import mlx.core as mx
@@ -820,6 +886,8 @@ class SimpleEngine(BaseEngine):
                 completion_tokens=getattr(
                     output, "completion_tokens", len(getattr(output, "tokens", []))
                 ),
+                cached_tokens=int(getattr(output, "cached_tokens", 0) or 0),
+                cache_detail=str(getattr(output, "cache_detail", "") or ""),
                 finish_reason=output.finish_reason,
             )
 
@@ -852,7 +920,7 @@ class SimpleEngine(BaseEngine):
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and self._is_mllm:
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
         request_seed = kwargs.pop("seed", None)
         max_prompt_tokens = int(kwargs.pop("max_prompt_tokens", 0) or 0)
@@ -863,7 +931,9 @@ class SimpleEngine(BaseEngine):
         )
 
         async with self._generation_lock:
-            _admission_wait = await self._await_prior_terminal_persistence(None)
+            request_id = kwargs.pop("request_id", None)
+            self._check_metal_resources()
+            _admission_wait = await self._await_prior_terminal_persistence(request_id)
             if request_seed is not None:
                 import mlx.core as mx
 
@@ -873,104 +943,165 @@ class SimpleEngine(BaseEngine):
             completion_tokens = 0
             finished = False
             self._abort_requested = False  # Reset at start of generation
-            self._current_request_id = kwargs.pop("request_id", None)
+            self._current_request_id = request_id
+            # A prompt prefill on the DFlash2 text lane checks this between chunks (cooperative cancel).
+            cancel_event = threading.Event()
+            if request_id:
+                self._cancel_events[request_id] = cancel_event
+            if self._llm_lyber_lane(kwargs):
+                self._hy4_tool_stop = threading.Event()
+                kwargs["_hy4_tool_stop"] = self._hy4_tool_stop
+            stream_iter = None
 
             try:
-                stream_iter = await self._run_model_call(
-                    lambda: iter(
-                        self._model.stream_generate(
-                            prompt=prompt,
-                            max_tokens=max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            stop=stop,
-                            **kwargs,
+                try:
+                    stream_iter = await self._run_model_call(
+                        lambda: iter(
+                            self._model.stream_generate(
+                                prompt=prompt,
+                                max_tokens=max_tokens,
+                                temperature=temperature,
+                                top_p=top_p,
+                                stop=stop,
+                                **kwargs,
+                            )
                         )
                     )
-                )
-            except Exception as gen_err:
-                logger.error(f"stream_generate failed to start: {gen_err}", exc_info=True)
-                raise
+                except Exception as gen_err:
+                    logger.error(f"stream_generate failed to start: {gen_err}", exc_info=True)
+                    raise
 
-            # Offload each next() call to thread pool so the event loop
-            # stays responsive for health checks during long prefills
-            _sentinel = object()
-            def _next():
-                try:
-                    return next(stream_iter)
-                except StopIteration:
-                    return _sentinel
+                # Offload each next() call to thread pool so the event loop
+                # stays responsive for health checks during long prefills
+                _sentinel = object()
+                def _next():
+                    try:
+                        with generation_cancellation_scope(cancel_event.is_set):
+                            return next(stream_iter)
+                    except StopIteration:
+                        return _sentinel
 
-            while True:
-                chunk = await self._run_model_call(_next)
-                if chunk is _sentinel:
-                    break
+                while True:
+                    try:
+                        chunk = await self._run_model_call(_next)
+                    except GenerationCancelled:
+                        self._abort_requested = False
+                        logger.info("SimpleEngine: prefill aborted by request")
+                        yield GenerationOutput(
+                            text=accumulated_text,
+                            new_text="",
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            finished=True,
+                            finish_reason="abort",
+                        )
+                        return
+                    if chunk is _sentinel:
+                        break
 
-                # Check abort flag between tokens
-                if self._abort_requested:
-                    self._abort_requested = False
-                    logger.info("SimpleEngine: generation aborted by request")
+                    # Check abort flag between tokens
+                    if self._abort_requested or cancel_event.is_set():
+                        self._abort_requested = False
+                        logger.info("SimpleEngine: generation aborted by request")
+                        yield GenerationOutput(
+                            text=accumulated_text,
+                            new_text="",
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            finished=True,
+                            finish_reason="abort",
+                        )
+                        break
+
+                    prompt_tokens = int(getattr(chunk, "prompt_tokens", 0) or 0) or prompt_tokens
+                    # The DFlash2 text lane reports a cumulative count (several tokens per chunk) and enforces
+                    # max_tokens itself: its own terminal chunk (finish reason, session-cache write) must be the one
+                    # that ends the stream. AR chunks are one token each and are cut here.
+                    lane_count = int(getattr(chunk, "completion_tokens", 0) or 0)
+                    completion_tokens = max(completion_tokens + (0 if lane_count else 1), lane_count)
+                    new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
+                    accumulated_text += new_text
+
+                    finished = getattr(chunk, "finished", False) or (
+                        not lane_count and completion_tokens >= max_tokens
+                    )
+                    finish_reason = None
+                    if finished:
+                        finish_reason = getattr(chunk, "finish_reason", None) or (
+                            "length" if completion_tokens >= max_tokens else "stop"
+                        )
+                        if prompt_tokens == 0:
+                            prompt_tokens = _count_llm_prompt_tokens(
+                                getattr(self._model, "tokenizer", None),
+                                prompt,
+                            )
+
+                    output = GenerationOutput(
+                        text=accumulated_text,
+                        new_text=new_text,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        tokens=list(getattr(chunk, "tokens", None) or []) if finished else [],
+                        cached_tokens=int(getattr(chunk, "cached_tokens", 0) or 0),
+                        cache_detail=str(getattr(chunk, "cache_detail", "") or ""),
+                        finished=finished,
+                        finish_reason=finish_reason,
+                        prefill_usage=(
+                            with_admission_wait(getattr(chunk, "prefill_usage", None), _admission_wait)
+                            if getattr(chunk, "prefill_usage", None) else None
+                        ),
+                        spec_stats=getattr(chunk, "spec_stats", None) if finished else None,
+                    )
+                    receipt = getattr(chunk, "persistence_future", None) if finished else None
+                    if receipt is not None and not strict_terminal_publish():
+                        # Publish now; the next generation's admission awaits the session-cache write.
+                        self._publish_terminal_early(receipt, request_id)
+                        yield output
+                    elif receipt is not None:
+                        self._pending_terminal_request_id = request_id
+                        try:
+                            async for terminal_output in terminal_persistence_outputs(
+                                output, receipt, request_id,
+                                lambda record: setattr(self, "_last_durability", record),
+                            ):
+                                yield terminal_output
+                        finally:
+                            self._pending_terminal_request_id = None
+                    else:
+                        yield output
+
+                    if finished:
+                        break
+
+                if not finished:
+                    if completion_tokens == 0 and max_tokens > 0 and not cancel_event.is_set():
+                        raise RuntimeError("Model stream ended without a token or terminal result")
+                    if prompt_tokens == 0:
+                        prompt_tokens = _count_llm_prompt_tokens(
+                            getattr(self._model, "tokenizer", None),
+                            prompt,
+                        )
                     yield GenerationOutput(
                         text=accumulated_text,
                         new_text="",
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         finished=True,
-                        finish_reason="abort",
+                        finish_reason="stop" if completion_tokens > 0 else None,
                     )
-                    break
-
-                prompt_tokens = (
-                    chunk.prompt_tokens
-                    if hasattr(chunk, "prompt_tokens")
-                    else prompt_tokens
-                )
-                completion_tokens += 1
-                new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
-                accumulated_text += new_text
-
-                finished = (
-                    getattr(chunk, "finished", False) or completion_tokens >= max_tokens
-                )
-                finish_reason = None
-                if finished:
-                    finish_reason = getattr(chunk, "finish_reason", "stop")
-                    if prompt_tokens == 0:
-                        prompt_tokens = _count_llm_prompt_tokens(
-                            getattr(self._model, "tokenizer", None),
-                            prompt,
-                        )
-
-                yield GenerationOutput(
-                    text=accumulated_text,
-                    new_text=new_text,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    finished=finished,
-                    finish_reason=finish_reason,
-                )
-
-                if finished:
-                    break
-
-            if not finished:
-                if completion_tokens == 0:
-                    logger.warning("stream_generate yielded zero tokens — model may have failed silently")
-                if prompt_tokens == 0:
-                    prompt_tokens = _count_llm_prompt_tokens(
-                        getattr(self._model, "tokenizer", None),
-                        prompt,
-                    )
-                yield GenerationOutput(
-                    text=accumulated_text,
-                    new_text="",
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    finished=True,
-                    finish_reason="stop" if completion_tokens > 0 else None,
-                )
-
-            self._current_request_id = None
+            finally:
+                # The consumer is gone or the stream ended: a prefill still running stops at its next chunk boundary,
+                # and the generator's own cleanup runs on the model worker before the lock is released.
+                cancel_event.set()
+                try:
+                    close = getattr(stream_iter, "close", None)
+                    if close is not None:
+                        await self._run_model_call(close)
+                finally:
+                    self._current_request_id = None
+                    self._hy4_tool_stop = None
+                    if request_id and self._cancel_events.get(request_id) is cancel_event:
+                        del self._cancel_events[request_id]
 
     async def chat(
         self,
@@ -1009,6 +1140,11 @@ class SimpleEngine(BaseEngine):
         # re-prefill every turn). Drain stream_chat() instead, so streamed
         # and non-streamed requests take the same route (MLLM.stream_chat
         # still sends audio and unsupported media to the native VLM path).
+        if self._llm_dflash2_lane(kwargs) or self._llm_lyber_lane(kwargs):
+            return await self._drain(self.stream_chat(
+                messages=messages, max_tokens=max_tokens, temperature=temperature, top_p=top_p, tools=tools,
+                images=images, videos=videos, **kwargs,
+            ))
         if self._is_mllm and _dflash2_enabled():
             final = None
             async for out in self.stream_chat(
@@ -1039,7 +1175,7 @@ class SimpleEngine(BaseEngine):
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and self._is_mllm:
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
 
         # Convert tools for template if provided
@@ -1055,6 +1191,7 @@ class SimpleEngine(BaseEngine):
         max_prompt_tokens = int(kwargs.pop("max_prompt_tokens", 0) or 0)
 
         async with self._generation_lock:
+            self._check_metal_resources()
             _admission_wait = await self._await_prior_terminal_persistence(None)
             request_seed = kwargs.pop("seed", None)
             if self._is_mllm:
@@ -1231,6 +1368,8 @@ class SimpleEngine(BaseEngine):
                     completion_tokens=getattr(
                         output, "completion_tokens", len(getattr(output, "tokens", []))
                     ),
+                    cached_tokens=int(getattr(output, "cached_tokens", 0) or 0),
+                    cache_detail=str(getattr(output, "cache_detail", "") or ""),
                     finish_reason=output.finish_reason,
                 )
 
@@ -1272,7 +1411,7 @@ class SimpleEngine(BaseEngine):
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and self._is_mllm:
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
 
         # Convert tools for template
@@ -1313,6 +1452,7 @@ class SimpleEngine(BaseEngine):
                 mllm_kwargs["tools"] = template_tools
 
             async with self._generation_lock:
+                self._check_metal_resources()
                 _admission_wait = await self._await_prior_terminal_persistence(request_id)
                 self._abort_requested = False
                 self._current_request_id = request_id
@@ -1590,6 +1730,10 @@ class SimpleEngine(BaseEngine):
         # A parser can recognize the tool in the final content delta before
         # its SSD fence settles. Let the server drain that existing terminal
         # instead of aborting and bypassing the write receipt.
+        event = getattr(self, "_hy4_tool_stop", None)
+        if event is not None and request_id == self._current_request_id:
+            event.set()
+            return True
         pending = getattr(self, "_pending_terminal_request_id", None)
         return pending is not None and pending == request_id
 
@@ -1629,6 +1773,17 @@ class SimpleEngine(BaseEngine):
             ],
         }
 
+    async def clear_lyber_prefix_cache(self, include_ssd):
+        if getattr(self._model, "_hy4_prefix_cache", None) is None:
+            return False
+        async with self._generation_lock:
+            cache = getattr(self._model, "_hy4_prefix_cache", None)
+            if cache is None:
+                return False
+            await self._await_prior_terminal_persistence(include_background=True)
+            await self._run_model_call(cache.clear_tiers, include_ssd)
+            return True
+
     async def clear_native_media_cache(self) -> bool:
         """Clear direct VLM prefix state without racing a model request."""
         async with self._generation_lock:
@@ -1643,7 +1798,10 @@ class SimpleEngine(BaseEngine):
             return True
 
     def get_cache_stats(self) -> dict[str, Any] | None:
-        """Get cache statistics (for MLLM models)."""
+        """Get native session cache statistics."""
+        cache = getattr(self._model, "_hy4_prefix_cache", None)
+        if cache is not None:
+            return {"lyber_hy4": cache.stats()}
         if self._is_mllm and self._model is not None:
             return self._model.get_cache_stats()
         return None

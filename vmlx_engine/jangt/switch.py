@@ -4,7 +4,16 @@ vmlx_engine.jangt.moe_kernels) or JANGH (jangtq2, vmlx_engine.jangh). Bundle con
   "jangt": {"version": 1, "code": "v2_halfbits", "state_bits": 12, "rotation": "hadamard128-signs"}
   quantization["model.layers.N.mlp.switch_mlp.<proj>"] = {"mode": "jangt", "kbits": K}            (JANGT)
                                                      = {"mode": "jangtq2", "bits": b, "rotation": "hadamard32"} (JANGH)
+                                                     = {"mode": "nvfp4", "group_size": 16, "bits": 4} |
+                                                       {"mode": "mxfp8", "group_size": 32, "bits": 8}  (native, e.g. the
+                                                       source checkpoint's own bytes; Inkling-2 JANGHT)
   gate_proj and up_proj share one format and width (fused kernel); down may differ.
+A native group is an MLX quantized switch projection (the loader's nn.quantize turns the placeholder SwitchLinear into a
+QuantizedSwitchLinear of that mode; a family loader may wrap it with its own global scale) and is called as one:
+proj(x, indices, sorted_indices=...).
+The activation is the model's SwiGLU variant (moe_kernels.act_value_metal), given by the model, never by the bundle:
+  "silu" (default; clamped at swiglu_limit when > 0: GLM-5.3 / DSV4.1), "oai" (MiniMax-M3: alpha 1.702, limit 7) or
+  "inkling" (Inkling-2: soft caps from the model config, moe_kernels.act_param).
 JANGT tensors per projection (all are module parameters, names = bundle names):
   jt_packed uint32 (E, N, W)   trellis rows, W = words_per_row(K_in, 12, K)
   jt_scale  float32 (E, N)     row scales (unit-gain refit included)
@@ -26,6 +35,26 @@ from vmlx_engine.jangt import v2l as VL
 
 SORT_THRESHOLD = 72      # > 64 so an 8-token speculative verify block (8 x top-8 = 64 slots) stays on the decode kernels
 PREFILL_EXPERT_GROUP = 64
+# native projection groups: mode -> (group_size, bits), the MLX quantization modes a routed group may keep as stored
+NATIVE_MODES = {"nvfp4": (16, 4), "mxfp8": (32, 8)}
+
+
+def group_format(entry: dict) -> str:
+    """Routed-group format of a per-module quantization entry: "jangt", "jangtq2" or "native" (fail closed)."""
+    mode = entry.get("mode") if isinstance(entry, dict) else None
+    if mode in ("jangt", "jangtq2"):
+        return mode
+    if mode in NATIVE_MODES:
+        if (entry.get("group_size"), entry.get("bits")) != NATIVE_MODES[mode]:
+            raise ValueError(f"jangt: unsupported native {mode} entry {entry}")
+        return "native"
+    raise ValueError(f"jangt: unsupported routed quantization entry {entry}")
+
+
+def _native_placeholder(input_dims: int, output_dims: int, num_experts: int):
+    """Unquantized stand-in the loader's nn.quantize replaces with the entry's QuantizedSwitchLinear (lazy zeros)."""
+    from mlx_lm.models.switch_layers import SwitchLinear
+    return SwitchLinear(input_dims, output_dims, num_experts, bias=False)
 
 
 def nax_prefill() -> bool:
@@ -92,23 +121,132 @@ class JTSwitchLinear(nn.Module):
 class JTMixedSwitchGLU(nn.Module):
     is_jangt = True
 
-    def __init__(self, D: int, I: int, E: int, gu: dict, dn: dict, n_out_gu: int, n_out_dn: int, limit: float = 0.0):
+    def __init__(self, D: int, I: int, E: int, gu: dict, dn: dict, n_out_gu: int, n_out_dn: int, limit: float = 0.0,
+                 act: str = "silu", alpha: float = 0.0):
         super().__init__()
         from vmlx_engine.jangh.switch import TQSwitchLinear
         self.D, self.I, self.E = D, I, E
         self.limit = float(limit)          # clamped SwiGLU (GLM-5.3: 10); 0 = plain SwiGLU (N0.5)
-        self.gu_fmt, self.dn_fmt = gu["mode"], dn["mode"]
-        if gu["mode"] == "jangt":
+        self.act = MK.check_act(act)       # "silu" | "oai" (SwiGLU-OAI, MiniMax-M3: alpha 1.702, limit 7) | "inkling"
+        self.alpha = MK.act_param(self.act, alpha)    # oai: alpha; inkling: (gate_softcap, up_softcap)
+        self.gu_fmt, self.dn_fmt = group_format(gu), group_format(dn)
+        if self.gu_fmt == "jangt":
             self.gate_proj = JTSwitchLinear(D, I, E, gu["kbits"], n_out_gu, False)
             self.up_proj = JTSwitchLinear(D, I, E, gu["kbits"], n_out_gu, False)
+        elif self.gu_fmt == "native":
+            self.gate_proj = _native_placeholder(D, I, E)
+            self.up_proj = _native_placeholder(D, I, E)
         else:
             self.gate_proj = TQSwitchLinear(D, I, E, gu["bits"], gu.get("rotation", "hadamard32"))
             self.up_proj = TQSwitchLinear(D, I, E, gu["bits"], gu.get("rotation", "hadamard32"))
-        if dn["mode"] == "jangt":
+        if self.dn_fmt == "jangt":
             self.down_proj = JTSwitchLinear(I, D, E, dn["kbits"], n_out_dn, True)
+        elif self.dn_fmt == "native":
+            self.down_proj = _native_placeholder(I, D, E)
         else:
             self.down_proj = TQSwitchLinear(I, D, E, dn["bits"], dn.get("rotation", "hadamard32"))
         self._U = None
+
+    # native groups (MLX quantized switch projections): the per-(row, slot) GEMV route for decode / verify rows (each
+    # product is its own M = 1 gather, so a row's result never depends on the other rows), sorted for prefill
+    def _native_nvfp4_gu_consts(self):
+        c = self.__dict__.get("_nvfp4_gu_consts")
+        if c is not None:
+            return c
+        c = False
+        if (
+            self.act == "inkling"
+            and (self.D, self.I) == (2304, 1152)
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        ):
+            from vmlx_engine.models.inkling2.masked_quantized import _global_scale, supports_masked_qmv
+            from vmlx_engine.models.inkling2.nvfp4 import ScaledQuantizedSwitchLinear
+
+            if (
+                type(self.gate_proj) is ScaledQuantizedSwitchLinear
+                and type(self.up_proj) is ScaledQuantizedSwitchLinear
+                and supports_masked_qmv(self.gate_proj, input_alignment=128)
+                and supports_masked_qmv(self.up_proj, input_alignment=128)
+            ):
+                caps = mx.array([float(self.alpha[0]), float(self.alpha[1])], mx.float32)
+                c = (_global_scale(self.gate_proj), _global_scale(self.up_proj), caps)
+                mx.eval(*c)
+        self.__dict__["_nvfp4_gu_consts"] = c
+        return c
+
+    def _native_nvfp4_dn_scale(self):
+        c = self.__dict__.get("_nvfp4_dn_scale")
+        if c is not None:
+            return c
+        c = False
+        if (
+            (self.I, self.D) == (1152, 2304)
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        ):
+            from vmlx_engine.models.inkling2.masked_quantized import _global_scale, supports_masked_qmv
+            from vmlx_engine.models.inkling2.nvfp4 import ScaledQuantizedSwitchLinear
+
+            if (
+                type(self.down_proj) is ScaledQuantizedSwitchLinear
+                and supports_masked_qmv(self.down_proj, input_alignment=128)
+            ):
+                c = _global_scale(self.down_proj)
+                mx.eval(c)
+        self.__dict__["_nvfp4_dn_scale"] = c
+        return c
+
+    def _native_gate_up(self, x2, idx2):
+        """Unsorted rows: (T*k, I) activations of every (token, slot)."""
+        if idx2.shape[1] == 8 and x2.dtype == mx.bfloat16:
+            consts = self._native_nvfp4_gu_consts()
+            if consts:
+                from vmlx_engine.models.inkling2.fused_nvfp4_experts import _gate_up_and_activation
+
+                gs, us, caps = consts
+                gate, up = self.gate_proj, self.up_proj
+                active = _gate_up_and_activation()(
+                    inputs=[
+                        x2, gate.weight, gate.scales, gs,
+                        up.weight, up.scales, us, idx2.astype(mx.uint32), caps,
+                    ],
+                    template=[("T", x2.dtype), ("K", self.D), ("N", self.I), ("R", 8)],
+                    grid=(32, self.I // 4, idx2.size),
+                    threadgroup=(32, 2, 1),
+                    output_shapes=[(idx2.size, self.I)],
+                    output_dtypes=[x2.dtype],
+                )[0]
+                return active.astype(mx.float32) if self.dn_fmt != "native" else active
+        xs = x2[:, None, None, :]
+        g = self.gate_proj(xs, idx2, sorted_indices=False)
+        u = self.up_proj(xs, idx2, sorted_indices=False)
+        h = MK.act_mlx(g.astype(mx.float32), u.astype(mx.float32), self.act, self.limit, self.alpha)
+        return h.reshape(-1, self.I)
+
+    def _native_down_weighted(self, h, idx2, w2, out_dtype):
+        T, k = idx2.shape
+        if k == 8 and out_dtype == mx.bfloat16:
+            ds = self._native_nvfp4_dn_scale()
+            if ds is not False and ds is not None:
+                from vmlx_engine.models.inkling2.fused_nvfp4_experts import _down_and_weighted_sum
+
+                down = self.down_proj
+                h_bf = h if h.dtype == out_dtype else h.astype(out_dtype)
+                return _down_and_weighted_sum()(
+                    inputs=[
+                        h_bf.reshape(T, k, 1, self.I),
+                        down.weight, down.scales, ds,
+                        idx2.astype(mx.uint32), w2.astype(mx.float32),
+                    ],
+                    template=[("T", out_dtype), ("K", self.I), ("N", self.D)],
+                    grid=(32, self.D // 4, idx2.size),
+                    threadgroup=(32, 1, 8),
+                    output_shapes=[(T, self.D)],
+                    output_dtypes=[out_dtype],
+                )[0]
+        y = self.down_proj(h.astype(out_dtype).reshape(T, k, 1, self.I), idx2, sorted_indices=False)
+        return (y.reshape(T, k, self.D).astype(mx.float32) * w2[..., None]).sum(axis=1).astype(out_dtype)
 
     # derived kernel inputs, built once after weights are bound (never parameters)
     def _unit(self):
@@ -133,17 +271,31 @@ class JTMixedSwitchGLU(nn.Module):
         return self._U
 
     def _decode_h(self, x2, idx2, rot_out: bool = False):
+        if self.gu_fmt == "native":
+            return self._native_gate_up(x2, idx2)
         if self.gu_fmt == "jangt":
             U = self._unit()
+            if not rot_out:
+                from vmlx_engine.jangt import fast_decode as FD
+
+                if FD.enabled(self) and FD.supported_gate_up(U, self.D, self.I):
+                    return FD.routed_gate_up(x2, idx2, U, self.limit, self.act, self.alpha)
             return MK.gather_gate_up_swiglu_v3(MK.rotate_rows(x2, U["su_gu"]), x2, idx2, U, out_dtype=mx.float32, limit=self.limit,
-                                               rot_out=rot_out, slot_fastest=x2.shape[0] > 1)
+                                               rot_out=rot_out, slot_fastest=x2.shape[0] > 1, act=self.act, alpha=self.alpha)
         from vmlx_engine.jangh import kernels as K
         g, u = self.gate_proj, self.up_proj
-        return K.gather_qmv(K.h32_rows(x2, mx.float32), g.tq2_packed, g.tq2_scales, g._cb, idx2.reshape(-1).astype(mx.uint32),
-                            g.bits, x_per_dispatch=False, packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
-                            slot_fastest=x2.shape[0] > 1)
+        xh, ids = K.h32_rows(x2, mx.float32), idx2.reshape(-1).astype(mx.uint32)
+        if g.tq2_packed.shape == u.tq2_packed.shape and g.tq2_scales.shape == u.tq2_scales.shape and g.bits == u.bits:
+            return K.gather_qmv(xh, g.tq2_packed, g.tq2_scales, g._cb, ids,
+                                g.bits, x_per_dispatch=False, packed_u=u.tq2_packed, scales_u=u.tq2_scales,
+                                limit=self.limit, slot_fastest=x2.shape[0] > 1, act=self.act, alpha=self.alpha)
+        hg, hu = (K.gather_qmv(xh, p.tq2_packed, p.tq2_scales, p._cb, ids, p.bits, x_per_dispatch=False,
+                               slot_fastest=x2.shape[0] > 1) for p in (g, u))
+        return MK.act_mlx(hg, hu, self.act, self.limit, self.alpha)
 
     def _decode_down(self, h, idx2, w2, out_dtype, h_rotated: bool = False):
+        if self.dn_fmt == "native":
+            return self._native_down_weighted(h, idx2, w2, out_dtype)
         if self.dn_fmt == "jangt":
             U = self._unit()
             return MK.gather_down_weighted_v3(MK.rotate_rows(h, U["sv_dn"], idx2.reshape(-1)), h, idx2, w2, U,
@@ -152,7 +304,13 @@ class JTMixedSwitchGLU(nn.Module):
         d = self.down_proj
         # JANGT_DN_ROT_KERNEL=1: the JANGH down kernel rotates each lane pair's 32 inputs itself (one dispatch less);
         # read per call for in-process A/B
-        in_kernel = not h_rotated and os.environ.get("JANGT_DN_ROT_KERNEL", "0") == "1"
+        in_kernel = not h_rotated and (
+            os.environ.get("JANGT_DN_ROT_KERNEL", "") == "1"
+            or (
+                getattr(self, "_jangh_rot_in_down", False)
+                and os.environ.get("JANGT_DN_ROT_KERNEL", "1") != "0"
+            )
+        )
         hr = h if (h_rotated or in_kernel) else K.h32_rows(h, mx.float32)
         return K.gather_qmv_weighted_down(hr, d.tq2_packed, d.tq2_scales, d._cb, idx2.astype(mx.uint32), w2,
                                           d.bits, out_dtype, rotate=in_kernel, slot_fastest=idx2.shape[0] > 1)
@@ -182,36 +340,58 @@ class JTMixedSwitchGLU(nn.Module):
         # JANGT gate/up feeding a JANGH down: the fused pass stores the activations Hadamard-32 rotated (H32 epilogue),
         # removing the separate h32_rows dispatch; same rounding (bf16 store, fp32 transform, bf16 store)
         h_rot = False
-        if self.gu_fmt == "jangt":
+        if self.gu_fmt == "native":
+            xs = x2[tok][:, None, :]
+            g = self.gate_proj(xs, idx_s, sorted_indices=True)[:, 0, :].astype(mx.float32)
+            u = self.up_proj(xs, idx_s, sorted_indices=True)[:, 0, :].astype(mx.float32)
+            h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
+        elif self.gu_fmt == "jangt":
             U = self._unit(); xr = MK.rotate_rows(x2, U["su_gu"])
-            ro = (plan is not None and self.dn_fmt != "jangt" and self.I % 64 == 0 and H32_EPILOGUE
+            ro = (plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
                   and os.environ.get("JANGT_H32_EPILOGUE", "1") != "0")
             if FUSED_GU_PREFILL and U["gate"]["n_out"] > 0 and U.get("gu_cols") is not None:
                 # one NAX pass: both weight tiles + outlier columns in the epilogue (jangt/prefill.py)
                 from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt
                 xo = x2[:, U["gu_cols"]].astype(mx.float32)[tok]
                 h_s = gather_gate_up_sorted_jt(xr.astype(mx.bfloat16)[tok], xo, U["gate"], U["up"], idx_s, limit=self.limit,
-                                               plan=plan, rotate_output=ro)
+                                               plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha)
                 h_rot = ro
             elif FUSED_GU_PREFILL and U["gate"]["n_out"] == 0:
                 from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt      # no outliers: plain fused SwiGLU pass
                 h_s = gather_qmm_sorted_jt(xr.astype(mx.bfloat16)[tok], U["gate"], idx_s, U["up"], limit=self.limit,
-                                           plan=plan, rotate_output=ro)
+                                           plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha)
                 h_rot = ro
             else:
                 xs_r, xs_x = xr[tok], x2[tok]
                 g = self._jt_mm(xs_r, xs_x, idx_s, U["gate"], plan); u = self._jt_mm(xs_r, xs_x, idx_s, U["up"], plan)
-                if self.limit > 0:
-                    g = mx.minimum(g, self.limit); u = mx.clip(u, -self.limit, self.limit)
-                h_s = g * mx.sigmoid(g) * u
+                h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
                 if ROUND_H_CONTROL:                                             # A/B control only: the fused kernels store bf16 h
                     h_s = h_s.astype(mx.bfloat16).astype(mx.float32)
         else:
             from vmlx_engine.jangh import kernels as K
             gp, upr = self.gate_proj, self.up_proj
-            h_s = K.gather_qmm_sorted(K.h32_rows(x2, x2.dtype)[tok], gp.tq2_packed, gp.tq2_scales, gp._cb, idx_s, gp.bits,
-                                      packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit).astype(mx.float32)
-        if self.dn_fmt == "jangt":
+            xh = K.h32_rows(x2, x2.dtype)[tok]
+            same_shape = (gp.tq2_packed.shape == upr.tq2_packed.shape
+                          and gp.tq2_scales.shape == upr.tq2_scales.shape and gp.bits == upr.bits)
+            if same_shape and plan is not None and K.nax_available():
+                h_s = K.gather_qmm_expert_sorted(
+                    xh, gp.tq2_packed, gp.tq2_scales, idx_s, gp.bits, plan,
+                    packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit,
+                    act=self.act, alpha=self.alpha,
+                ).astype(mx.float32)
+            elif same_shape:
+                h_s = K.gather_qmm_sorted(
+                    xh, gp.tq2_packed, gp.tq2_scales, gp._cb, idx_s, gp.bits,
+                    packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit,
+                    act=self.act, alpha=self.alpha,
+                ).astype(mx.float32)
+            else:
+                g = K.gather_qmm_sorted(xh, gp.tq2_packed, gp.tq2_scales, gp._cb, idx_s, gp.bits).astype(mx.float32)
+                u = K.gather_qmm_sorted(xh, upr.tq2_packed, upr.tq2_scales, upr._cb, idx_s, upr.bits).astype(mx.float32)
+                h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
+        if self.dn_fmt == "native":
+            y_s = self.down_proj(h_s.astype(x2.dtype)[:, None, :], idx_s, sorted_indices=True)[:, 0, :]
+        elif self.dn_fmt == "jangt":
             U = self._unit()
             y_s = self._jt_mm(MK.rotate_rows(h_s, U["sv_dn"], idx_s), h_s, idx_s, U["down"], plan)
         else:
@@ -240,12 +420,34 @@ class JTMixedSwitchGLU(nn.Module):
         y = y_s.astype(mx.float32)[mx.argsort(order)].reshape(T, k, -1)
         return (y * w2[..., None]).sum(axis=1)
 
-    def routed(self, x, indices, scores):
+    def routed(self, x, indices, scores, *, force_decode: bool = False):
         lead, kk = x.shape[:-1], indices.shape[-1]
         x2 = x.reshape(-1, self.D); idx2 = indices.reshape(-1, kk).astype(mx.int32); w2 = scores.reshape(-1, kk).astype(mx.float32)
-        if idx2.size < SORT_THRESHOLD or not nax_prefill():
+        sort_thresh = 136 if self.act == "inkling" else SORT_THRESHOLD
+        if force_decode or idx2.size < sort_thresh or not nax_prefill():
+            if self.gu_fmt == "jangt" and self.dn_fmt == "jangt":
+                from vmlx_engine.jangt import fast_decode as FD
+
+                U = self._unit()
+                if FD.enabled(self) and FD.supported(U, self.D, self.I):
+                    # VMLX_JANGT_FAST (default on only for units a MiniMax-M3 load marked; =0 / =1 force it for every
+                    # model): the v4 decode kernels (packed rows, folded code statistics) for decode steps AND verify
+                    # rows alike -- row-invariant, not bit-identical to v3 (jangt/fast_decode.py)
+                    y = FD.routed_fast(x2, idx2, w2, U, self.limit, self.act, self.alpha)
+                    return y.astype(x.dtype).reshape(*lead, self.D)
+            if x2.shape[0] > 1 and self.gu_fmt == "jangt" and self.dn_fmt == "jangt":
+                from vmlx_engine.jangt import grouped_decode as GD
+
+                if GD.grouped_enabled():
+                    # few rows (a speculative verify): each expert decoded once for every row that picked it,
+                    # bit-identical to the per-(row, slot) v3 kernels below (tests/test_jangt_grouped_decode.py)
+                    U = self._unit()
+                    h = GD.gate_up_swiglu_grouped(MK.rotate_rows(x2, U["su_gu"]), x2, idx2, U, out_dtype=mx.float32,
+                                                  limit=self.limit, act=self.act, alpha=self.alpha)
+                    y = GD.down_weighted_grouped(MK.rotate_rows(h, U["sv_dn"], idx2.reshape(-1)), h, idx2, w2, U)
+                    return y.astype(x.dtype).reshape(*lead, self.D)
             # JANGT gate/up feeding a JANGH down: rotate the activations in the gate/up epilogue (one dispatch less)
-            ro = (self.gu_fmt == "jangt" and self.dn_fmt != "jangt" and self.I % 32 == 0
+            ro = (self.gu_fmt == "jangt" and self.dn_fmt == "jangtq2" and self.I % 32 == 0
                   and os.environ.get("JANGT_ROT_OUT_DECODE", "0") == "1")   # measured neutral (-0.6%), off
             y = self._decode_down(self._decode_h(x2, idx2, rot_out=ro), idx2, w2, x.dtype, h_rotated=ro)
         else:
@@ -282,9 +484,26 @@ def enable_fused_combine(model: nn.Module) -> int:
     return n
 
 
+def enable_fast_decode_default(model: nn.Module) -> int:
+    """Make the fast JANGT decode kernels (jangt/fast_decode.py) the default of every JANGT routed stack of ``model``
+    (``VMLX_JANGT_FAST`` unset). Per model, never global: only MiniMax-M3 / M3.1 calls it (qualified on its real
+    bundle, 2026-10-29); ``VMLX_JANGT_FAST=0`` still turns it off, ``=1`` still turns it on for every model. Returns
+    the count."""
+    from vmlx_engine.jangt.fast_decode import DEFAULT_ATTR
+
+    n = 0
+    for _, module in model.named_modules():
+        if isinstance(module, JTMixedSwitchGLU):
+            object.__setattr__(module, DEFAULT_ATTR, True)
+            n += 1
+    return n
+
+
 def install_jangt(model: nn.Module, config: dict) -> int:
     """Replace every routed SwitchGLU with a JTMixedSwitchGLU per the per-module contract (fail closed). config:
-    {"jangt", "quantization", optional "swiglu_limit" (clamped SwiGLU, GLM-5.3 = 10; absent/0 = plain SwiGLU)}.
+    {"jangt", "quantization", optional "swiglu_limit" (clamped SwiGLU, GLM-5.3 = 10; absent/0 = plain SwiGLU),
+    optional "swiglu_kind" ("silu" default | "oai": SwiGLU-OAI, MiniMax-M3) + "swiglu_alpha" (oai)}. The activation keys
+    come from the model's own config, not from the bundle's jangt block.
     Paths containing "mtp" are skipped (MTP heads are not part of the JANGT contract)."""
     from mlx_lm.models.switch_layers import SwitchGLU
     jt = config.get("jangt") or {}
@@ -293,6 +512,8 @@ def install_jangt(model: nn.Module, config: dict) -> int:
     quant = config.get("quantization") or {}
     n_out = jt.get("outlier_columns", {})
     limit = float(config.get("swiglu_limit", 0.0) or 0.0)
+    act = MK.check_act(config.get("swiglu_kind") or "silu")
+    alpha = float(config.get("swiglu_alpha", 0.0) or 0.0)
     count = 0
     for path, mod in list(model.named_modules()):
         sw = getattr(mod, "switch_mlp", None)
@@ -308,7 +529,11 @@ def install_jangt(model: nn.Module, config: dict) -> int:
             if v.get("mode") not in ("jangt", "jangtq2"):
                 raise ValueError(f"jangt: unsupported mode {v} for {key}")
         E, I, D = sw.gate_proj.weight.shape
+        mod_limit = getattr(mod, "expert_swiglu_limit", None)
+        eff_limit = float(mod_limit) if mod_limit is not None else limit
+        eff_act = getattr(mod, "expert_swiglu_act", None) or act
         mod.switch_mlp = JTMixedSwitchGLU(D, I, E, ents["gate_proj"], ents["down_proj"],
-                                          int(n_out.get(f"{key}.gate_proj", 0)), int(n_out.get(f"{key}.down_proj", 0)), limit)
+                                          int(n_out.get(f"{key}.gate_proj", 0)), int(n_out.get(f"{key}.down_proj", 0)), eff_limit,
+                                          eff_act, alpha)
         count += 1
     return count

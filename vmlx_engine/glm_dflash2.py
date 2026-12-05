@@ -172,7 +172,9 @@ def _prefill(target: GLMDFlashTarget, prompt: mx.array, cache, step: int, hidden
     while start < prompt.size:
         raise_if_generation_cancelled()          # cooperative cancel at each prefill chunk (SimpleEngine scope)
         rem = prompt.size - start
-        end = start + (1 if rem == 1 else min(step, rem - 1)) if taps else start + min(step, rem)
+        # Hidden capture must not change recurrent prefill geometry: the AR
+        # control needs the same single-token tail as speculative generation.
+        end = start + (1 if rem == 1 else min(step, rem - 1))
         logits = target.forward(prompt[None, start:end], cache, verify=False, taps=taps, last_row=True,
                                 inputs_embeds=None if embeds is None else embeds[:, start:end])
         if taps:
@@ -457,6 +459,9 @@ class PrefixStore:
             self.last_persistence = self.disk.put(key, snap)
             snap.receipt = self.last_persistence
             self.release_durable_ram()
+            # When the snapshot remains in RAM, tool-result continuations hit
+            # RAM directly and do not need an admission wait on the SSD flush!
+            self.last_persistence.vmlx_lookup_served_from_ram = bool(key in self.entries)
 
     def _evict(self):
         while len(self.entries) > self.max_entries or (len(self.entries) > 1 and self.nbytes() > self.max_bytes):
@@ -465,6 +470,16 @@ class PrefixStore:
 
     def nbytes(self) -> int:
         return sum(_cache_nbytes(e.cache) for e in self.entries.values())
+
+
+class _FrozenPrefixSnapshot:
+    """CPU-owned safetensors image; no MLX arrays cross into the IO worker."""
+
+    __slots__ = ("data", "parent")
+
+    def __init__(self, data: bytes, parent):
+        self.data = data
+        self.parent = None if parent is None else dict(parent)
 
 
 class PrefixDiskTier:
@@ -533,7 +548,16 @@ class PrefixDiskTier:
             receipt.set_result({"outcome": "already_durable", "durable": True,
                                 "retained_tokens": len(key), "detail": "glm-dflash2-prefix-disk"})
             return receipt
-        self._queue.put((name, key, snap, receipt, parent_receipt))
+        try:
+            frozen = self._freeze(key, snap)
+        except Exception as e:
+            self.errors += 1
+            import logging
+            logging.getLogger(__name__).warning("glm dflash2 prefix snapshot freeze failed: %s", e)
+            receipt.set_result({"outcome": "failed", "durable": False,
+                                "retained_tokens": 0, "detail": str(e)[:200]})
+            return receipt
+        self._queue.put((name, key, frozen, receipt, parent_receipt))
         return receipt
 
     def flush(self) -> None:
@@ -601,7 +625,17 @@ class PrefixDiskTier:
         except Exception:
             return False
 
-    def _write(self, name, key, snap):
+    @classmethod
+    def _freeze(cls, key, snap):
+        """Evaluate and serialize on the model-owning thread before handing off.
+
+        Hidden rows and logits can still carry pending MLX graphs even when
+        the cache state was evaluated. Serialization on the IO thread can
+        evaluate those graphs on a missing or concurrently used Metal stream.
+        BytesIO also detaches the payload from Metal-backed memory before the
+        writer owns it, preserving native dtypes and the existing file format.
+        """
+        import io
         import json
         # int64: image prefixes are keyed with per-item ids above the int32 range (_dflash2_rounds key_ids).
         arrays = {"ids": mx.array(list(key), dtype=mx.int64), "hidden": snap.hidden, "logits": snap.logits}
@@ -614,10 +648,15 @@ class PrefixDiskTier:
                 if v is not None:
                     arrays[f"c{i}.{j}"] = v
         parent = getattr(snap, "parent", None)
-        self._catalog.save(name, len(key), lambda tmp: mx.save_safetensors(
-            str(tmp), arrays, metadata={"format": self.FORMAT, "layers": json.dumps(layers),
-                                        "parent": json.dumps(parent)},
-        ))
+        buffer = io.BytesIO()
+        mx.save_safetensors(buffer, arrays, metadata={
+            "format": cls.FORMAT, "layers": json.dumps(layers),
+            "parent": json.dumps(parent),
+        })
+        return _FrozenPrefixSnapshot(buffer.getvalue(), parent)
+
+    def _write(self, name, key, snap):
+        self._catalog.save(name, len(key), lambda tmp: tmp.write_bytes(snap.data))
         self._load_index()
         with self._lock:
             self.writes += 1
@@ -817,10 +856,28 @@ def session_cache_stats() -> dict:
 def clear_sessions(include_ssd: bool) -> int:
     """Called on the model worker with the engine generation lock held."""
     removed = 0
+    cleared_disk = False
     for store in list(_PREFIX_STORES.values()):
         if include_ssd and store.disk is not None:
             removed += store.disk.clear()
+            cleared_disk = True
         store.entries.clear()
+    if include_ssd and not cleared_disk and _PREFIX_DISK["root"]:
+        # A restarted server has a configured namespace but no PrefixStore
+        # until its first request. Clear that namespace too, without opening
+        # a model-bound RAM store or touching other bundles in the SSD pool.
+        import math
+        from .utils.glm_prefix_disk_store import GlmPrefixDiskStore
+
+        cap = _PREFIX_DISK["max_bytes"]
+        disk = GlmPrefixDiskStore(
+            _PREFIX_DISK["root"], _PREFIX_DISK["model_key"],
+            int(cap) if math.isfinite(cap) else 0,
+        )
+        try:
+            removed += disk.clear()
+        finally:
+            disk.close()
     return removed
 
 
@@ -1187,7 +1244,9 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
         yield [tokens[-1]], 0
         if tokens[-1] in eos:
             return
-        policy = AdaptiveSpec(bs0, costs=adaptive_costs(target, bs0)) if adaptive else None
+        # Rule 0: trained block_size is a starting scale, never a hard ceiling; allow AdaptiveSpec to explore up to 2x (<=16).
+        bmax_adaptive = bs0 if block_size is not None else max(bs0, min(2 * bs0, 16))
+        policy = AdaptiveSpec(bmax_adaptive, costs=adaptive_costs(target, bmax_adaptive)) if adaptive else None
 
         def sample_row(lg, hist):
             last = lg[:, -1:]

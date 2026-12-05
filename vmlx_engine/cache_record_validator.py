@@ -328,6 +328,13 @@ def validate_quantized_cache_chain(blocks: list[Any]) -> tuple[bool, str]:
         elif tag == "zaya_cca":
             yield path, (tag,), contains_quantized(entry)
             yield from visit(entry[1], path + ("cca_kv",))
+        elif tag == "fp8_kv":
+            layout = (
+                tuple(entry[1][0].shape[:2]),
+                int(entry[1][0].shape[-1]),
+                int(entry[2][0].shape[-1]),
+            )
+            yield path, (tag, layout), True
         elif tag == "quantized_kv":
             _, group, bits = parse_quantized_kv_meta(entry[3])
             layout = tuple(
@@ -405,15 +412,20 @@ def _validate_glm5_typed_state(
     schema that can drift.
     """
 
-    if class_name not in {"Glm5KDACache", "Glm5MLACache"}:
+    if class_name not in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
         return False, f"{label}: unsupported GLM typed class {class_name!r}"
     try:
-        from .models.glm5_next.glm5_next import Glm5KDACache, Glm5MLACache
+        if class_name == "Ling32KDACache":
+            from .models.bailing_moe_v3_vl.language import Ling32KDACache
 
-        cache_class = {
-            "Glm5KDACache": Glm5KDACache,
-            "Glm5MLACache": Glm5MLACache,
-        }[class_name]
+            cache_class = Ling32KDACache
+        else:
+            from .models.glm5_next.glm5_next import Glm5KDACache, Glm5MLACache
+
+            cache_class = {
+                "Glm5KDACache": Glm5KDACache,
+                "Glm5MLACache": Glm5MLACache,
+            }[class_name]
         cache_class.from_state(state, meta)
     except (TypeError, ValueError) as exc:
         return False, f"{label}: {exc}"
@@ -569,6 +581,18 @@ def validate_cache_record(
                         return False, (
                             f"layer {i} 'rotating_kv'.keep: {keep} > {max_size}"
                         ), total_bytes
+
+        elif tag in ("fp8_kv", "rotating_fp8_kv"):
+            if len(entry) != 4:
+                return False, f"layer {i} '{tag}': len={len(entry)} != 4", total_bytes
+            for tup_label, tup in (("keys", entry[1]), ("values", entry[2])):
+                if not isinstance(tup, (tuple, list)) or len(tup) != 2:
+                    return False, f"layer {i} '{tag}' {tup_label}: expected 2-tuple", total_bytes
+                for j, sub in enumerate(tup):
+                    ok, nb, reason = _validate_tensor(sub, label=f"{tup_label}[{j}]", layer_idx=i)
+                    if not ok:
+                        return False, reason, total_bytes
+                    total_bytes += nb
 
         elif tag == "quantized_kv":
             # The explicit codec is required; a guessed default can interpret
@@ -1410,7 +1434,21 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
             ok, reason = _validate_quant_meta(meta, label=f"layer {layer_idx}.meta")
             if not ok:
                 return False, reason, total
-        elif cls_name in {"Glm5KDACache", "Glm5MLACache"}:
+        elif cls_name == "ErnieLayerCache":
+            try:
+                from .models.ernie5_5_moe.cache import ErnieLayerCache
+
+                ErnieLayerCache.from_state(state, meta)
+            except (TypeError, ValueError) as exc:
+                return False, f"layer {layer_idx}.meta: {exc}", total
+        elif cls_name == "HyV4LayerCache":
+            try:
+                from .models.hy_v4_flash.cache import HyV4LayerCache
+
+                HyV4LayerCache.from_state(state, meta)
+            except (TypeError, ValueError) as exc:
+                return False, f"layer {layer_idx}.meta: {exc}", total
+        elif cls_name in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
             ok, reason = _validate_glm5_typed_state(
                 cls_name,
                 state,
@@ -1497,7 +1535,7 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
         total += nb
         meta = getattr(layer_cache, "meta_state", None)
         cls_name = type(layer_cache).__name__
-        if cls_name in {"Glm5KDACache", "Glm5MLACache"}:
+        if cls_name in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
             ok, reason = _validate_glm5_typed_state(
                 cls_name,
                 getattr(layer_cache, "state", None),

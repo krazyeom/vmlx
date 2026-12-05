@@ -34,6 +34,9 @@ _SLOW_FAMILY_TIMEOUTS = {
     "deepseek_v4_1": DSV4_DEFAULT_TIMEOUT_SECONDS,
     "minimax_m3": 900,
     "openpangu_v2": 900,
+    "ernie5_5": 900,
+    "hy_v4_flash": 900,
+    "lyber_hy4": 900,
     # Hybrid SSM+attention families chunk their prefill, so a long prompt takes
     # minutes before the first token. FOUND LIVE IN THE APP, not by API testing:
     # a 101,502-token prompt to Qwen3.6-27B rendered "Message failed — Request
@@ -92,6 +95,9 @@ def _configure_generic_tq_diagnostic_policy(log) -> bool:
     )
     return False
 
+class MiniCPMCachePolicyError(ValueError):
+    """Raised when MiniCPM is launched with an unsafe stored-KV codec."""
+
 
 
 def _argv_has_option(argv: list[str], option: str) -> bool:
@@ -120,6 +126,37 @@ def _split_cli_values(values: list[str] | None) -> list[str]:
             if item:
                 out.append(item)
     return out
+
+
+def _apply_minicpm_cache_policy(args, model_config, logger) -> bool:
+    """Keep MiniCPM on the cache mode cleared by live validation."""
+    hints = dict(getattr(model_config, "architecture_hints", None) or {})
+    family = str(getattr(model_config, "family_name", "unknown") or "unknown")
+    if family != "minicpm":
+        return False
+
+    selected = str(
+        getattr(args, "kv_cache_quantization", "none") or "none"
+    ).strip().lower()
+    blocked = set(hints.get("blocked_kv_cache_storage_quantizations") or ())
+    if getattr(args, "kv_cache_quantization_explicit", False):
+        if selected in blocked:
+            raise MiniCPMCachePolicyError(
+                "MiniCPM blocks explicit --kv-cache-quantization "
+                f"{selected}: source-model validation reproduced cold/warm "
+                "output divergence. Use automatic mode or "
+                "--kv-cache-quantization none."
+            )
+        return True
+
+    args.kv_cache_quantization = "none"
+    os.environ["VMLX_DISABLE_TQ_KV"] = "1"
+    os.environ.pop("VMLX_FORCE_TQ_AUTO", None)
+    logger.info(
+        "MiniCPM cache policy: automatic mode uses native raw KV because "
+        "source-model validation reproduced cold/warm divergence with q4/q8"
+    )
+    return True
 
 
 def _parse_lora_scales(values: list[str] | None) -> list[float] | None:
@@ -887,10 +924,21 @@ def _apply_dsv41_runtime_policy(args, logger):
         args.speculative_model = None
         changes.append("speculative_model=off")
         logger.warning("DSV4.1-Flash detected — ignoring --speculative-model; the bundle's own "
-                       "dSpark draft is used (VMLX_DSV41_DSPARK=0 disables it).")
+                       "dSpark draft is used (--dspark off disables it).")
     if changes:
         logger.info("DSV4.1-Flash runtime policy: %s", ", ".join(changes))
     return True, tuple(changes)
+
+
+def export_dspark_choice(args) -> None:
+    """Export ``--dspark on|off`` as ``VMLX_DSPARK=1|0`` before the model loads.
+
+    Every bundled-DSpark loader reads it: dspark/runtime.load_dspark_runtime (MiniCPM-V-4.7, MiniMax-M3 / M3.1) and
+    loaders/load_jangtq_dsv41.dsv41_dspark_decision (DeepSeek-V4.1, where it also outranks the diagnostic
+    ``VMLX_DSV41_DSPARK`` lever). ``auto`` exports nothing: a bundle that ships a drafter uses it."""
+    mode = getattr(args, "dspark", "auto")
+    if mode in ("on", "off"):
+        os.environ["VMLX_DSPARK"] = "1" if mode == "on" else "0"
 
 
 def _runtime_is_mllm(args) -> bool:
@@ -1222,6 +1270,7 @@ _PAGED_INCOMPATIBLE_FAMILIES = {
     "minimax_m3",
     "minimax_m3_vl",
     "openpangu_v2",
+    "ernie5_5",
 }
 
 # MLLM loads normally skip the generic paged default, but gemma4's typed
@@ -1341,6 +1390,20 @@ def _configure_vision_feature_ssd(args, explicit) -> None:
         logger.warning("Vision feature SSD cache unavailable", exc_info=True)
 
 
+def _m3_forces_paged_off(use_paged_cache: bool) -> bool:
+    """Whether a MiniMax-M3 launch turns a requested paged RAM tier off: only without the aligned prefill geometry
+    (``VMLX_M3_ALIGNED_PREFIX=0``) and without the ``VMLX_M3_ALLOW_PAGED`` experiment switch."""
+    import os as _os
+
+    from .models.minimax_m3 import prefill_geometry as _m3_pg
+
+    return (
+        bool(use_paged_cache)
+        and not _os.environ.get("VMLX_M3_ALLOW_PAGED")
+        and not _m3_pg.aligned_prefix_enabled()
+    )
+
+
 def serve_command(args):
     """Start the OpenAI-compatible server."""
     import logging
@@ -1354,6 +1417,7 @@ def serve_command(args):
 
     logger = logging.getLogger(__name__)
     _is_image = _is_image_serve_request(args)
+    _is_lyber_dfly = False
 
     # Engine-owned lifecycle progress: one generation per serve attempt. The
     # panel reads the mirrored LOADPROGRESS stdout lines during cold start
@@ -1407,7 +1471,63 @@ def serve_command(args):
         _op_cfgp = _op_os.path.join(getattr(args, "model", "") or "", "config.json")
         if _op_os.path.isfile(_op_cfgp):
             _op_c = _op_json.load(open(_op_cfgp))
-            if str(_op_c.get("model_type", "")).lower() == "openpangu_v2":
+            if str(_op_c.get("model_type", "")).lower() == "ernie5_5_moe":
+                from .models.ernie5_5_moe.cache import register_ernie_cache_class
+                register_ernie_cache_class()
+                if (
+                    getattr(args, "enable_block_disk_cache", False)
+                    and not getattr(args, "enable_disk_cache", False)
+                    and getattr(args, "enable_prefix_cache", True)
+                    and not getattr(args, "disable_prefix_cache", False)
+                ):
+                    args.enable_disk_cache = True
+                _apply_openpangu_cache_policy(args, logger)
+                args.enable_jit = False
+                if getattr(args, "is_mllm", False):
+                    args.is_mllm = False
+                logger.info(
+                    "ERNIE 5.5 Flash AUTODETECTED (ernie5_5_moe) -> auto-settings: "
+                    "cache=exact-typed HCA+MLA (~8.7 KB/tok) RAM+SSD(prompt_l2=%s), tq_kv=OFF, "
+                    "tool_parser=%s, reasoning_parser=%s, dspark=auto",
+                    "ON" if getattr(args, "enable_disk_cache", False) else "off",
+                    getattr(args, "tool_call_parser", None) or "ernie(auto)",
+                    getattr(args, "reasoning_parser", None) or "ernie(auto)",
+                )
+            elif _op_c.get("model_type") == "lyber_hy4_text":
+                # The conversion keeps the source tokenizer's media IDs but
+                # ships only text weights, including when the draft is off.
+                args.is_mllm = False
+                args.force_text_only = server._force_text_only = True
+                _is_lyber_dfly = (
+                    getattr(args, "dspark", "auto") != "off"
+                    and not getattr(args, "speculative_model", None)
+                    and _op_os.path.isfile(_op_os.path.join(args.model, "dfly2", "model.safetensors"))
+                )
+                if _is_lyber_dfly:
+                    args.continuous_batching = False
+            elif str(_op_c.get("model_type", "")).lower() == "hy_v4_flash":
+                from .models.hy_v4_flash.cache import register_hy4_cache_class
+                register_hy4_cache_class()
+                if (
+                    getattr(args, "enable_block_disk_cache", False)
+                    and not getattr(args, "enable_disk_cache", False)
+                    and getattr(args, "enable_prefix_cache", True)
+                    and not getattr(args, "disable_prefix_cache", False)
+                ):
+                    args.enable_disk_cache = True
+                _apply_openpangu_cache_policy(args, logger)
+                args.enable_jit = False
+                if getattr(args, "is_mllm", False):
+                    args.is_mllm = False
+                logger.info(
+                    "Hy4-flash AUTODETECTED (hy_v4_flash) -> auto-settings: "
+                    "cache=exact-typed SWA+DSA+IndexPool+Engram RAM+SSD(prompt_l2=%s), tq_kv=OFF, "
+                    "tool_parser=%s, reasoning_parser=%s, dfly2=auto",
+                    "ON" if getattr(args, "enable_disk_cache", False) else "off",
+                    getattr(args, "tool_call_parser", None) or "hy_v4_flash(auto)",
+                    getattr(args, "reasoning_parser", None) or "hy4(auto)",
+                )
+            elif str(_op_c.get("model_type", "")).lower() == "openpangu_v2":
                 _apply_openpangu_cache_policy(args, logger)
                 _op_jit_forced_off = bool(getattr(args, "enable_jit", False))
                 if _op_jit_forced_off:
@@ -1497,9 +1617,13 @@ def serve_command(args):
                 # app registry) cannot silently corrupt M3. M3 keeps its native MSA
                 # cache plus the M3-aware prefix/block-disk L2 tier. Escape hatch for
                 # experiments only: VMLX_M3_ALLOW_PAGED=1.
-                if getattr(args, "use_paged_cache", False) and not _m3_os.environ.get(
-                    "VMLX_M3_ALLOW_PAGED"
-                ):
+                # Since the aligned prefill geometry (models/minimax_m3/prefill_geometry.py, default on) every
+                # tier, the paged RAM blocks included, reuses only chunk-boundary / turn-cut prefixes computed in a
+                # cold prefill's own chunks: measured 2026-10-31 on MiniMax-M3.1 JANGHT1.9 with --use-paged-cache
+                # (RAM + SSD), cached == cold 17/17 incl. partial hits at non-aligned divergence points and restart
+                # restores. The override now applies only when that geometry is switched off
+                # (VMLX_M3_ALIGNED_PREFIX=0), the relative chunking the 2026-08-10 corruption was measured on.
+                if _m3_forces_paged_off(getattr(args, "use_paged_cache", False)):
                     args.use_paged_cache = False
                     logger.warning(
                         "MiniMax-M3: forcing paged cache OFF. The paged tier has no "
@@ -1556,6 +1680,18 @@ def serve_command(args):
     # objects returned by the architecture and impose no additional stored
     # codec. Explicit q4/q8 remain diagnostic CLI choices and explicit none is
     # equivalent to the production default.
+    # Explicit --fp8-kv-cache flag (panel & CLI parity)
+    _fp8_kv_choice = str(getattr(args, "fp8_kv_cache", None) or "").strip().lower()
+    if _fp8_kv_choice == "on":
+        args.kv_cache_quantization = "fp8"
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+    elif _fp8_kv_choice == "off":
+        os.environ["VMLX_FP8_KV_DISABLE"] = "1"
+        if getattr(args, "kv_cache_quantization", None) == "fp8":
+            args.kv_cache_quantization = "none"
+    elif _fp8_kv_choice == "auto":
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+
     _m3_forced_no_kvq = bool(getattr(args, "_m3_force_no_kv_cache_quantization", False))
     _openpangu_forced_no_kvq = bool(
         getattr(args, "_openpangu_force_no_kv_cache_quantization", False)
@@ -1619,27 +1755,25 @@ def serve_command(args):
         _default_kvq = os.environ.get(
             "VMLX_DEFAULT_KV_CACHE_QUANTIZATION", _fallback_kvq
         )
-        if _default_kvq not in ("none", "q4", "q8"):
+        if _default_kvq not in ("none", "q4", "q8", "fp8"):
             logger.warning(
                 "Invalid VMLX_DEFAULT_KV_CACHE_QUANTIZATION=%r; using %s",
                 _default_kvq,
                 _fallback_kvq,
             )
             _default_kvq = _fallback_kvq
-        # 2026-08-21: stored cache is FULL PRECISION for every family. The
-        # per-bundle fallback above used to pick none/q4/q8 by bundle shape, so
-        # "TQ is off for the model I tested" never generalised. Measured on
-        # Qwen3.8-27B, stored q4 vs none: 2.33 vs 2.35s full hit, 2.95 vs 2.97s
-        # partial, identical 3531MB on disk — under 1%, so exactness is free.
-        # VMLX_DEFAULT_KV_CACHE_QUANTIZATION still overrides for diagnostics.
         _full_precision_default = os.environ.get(
             "VMLX_DEFAULT_KV_CACHE_QUANTIZATION", "none"
         )
-        if _full_precision_default not in ("none", "q4", "q8"):
+        if _full_precision_default not in ("none", "q4", "q8", "fp8"):
             _full_precision_default = "none"
         args.kv_cache_quantization = _full_precision_default
         _default_kvq = _full_precision_default
         args.kv_cache_quantization_explicit = False
+        if _full_precision_default == "fp8":
+            os.environ["VMLX_KV_CACHE_QUANT"] = "fp8"
+        else:
+            os.environ.pop("VMLX_KV_CACHE_QUANT", None)
         # Generic TurboQuant used to be forced ON here for every compatible
         # model. That silently replaced architecture-native cache classes and
         # made the app's omitted/Auto setting architecture-dependent. Native is
@@ -1682,6 +1816,7 @@ def serve_command(args):
         args.generic_tq_diagnostic_opt_in = False
         os.environ["VMLX_DISABLE_TQ_KV"] = "1"
         os.environ.pop("VMLX_FORCE_TQ_AUTO", None)
+        os.environ["VMLX_KV_CACHE_QUANT"] = str(args.kv_cache_quantization)
         logger.info(
             f"--kv-cache-quantization={args.kv_cache_quantization} explicit; "
             f"VMLX_DISABLE_TQ_KV=1 set so JANG-calibrated TurboQuant KV is "
@@ -1969,6 +2104,7 @@ def serve_command(args):
     try:
         from .model_config_registry import get_model_config_registry
         _mc = get_model_config_registry().lookup(args.model)
+        _apply_minicpm_cache_policy(args, _mc, logger)
         # SSM disk restore remains governed by the explicit
         # VMLX_DISABLE_SSM_DISK_RESTORE opt-out in the disk store. Do not
         # silently disable it by family here: current Qwen hybrid records are
@@ -2315,10 +2451,11 @@ def serve_command(args):
                         # for DSV4/M3, but be defensive: never default-on for them).
                         _excluded_family = _mc.family_name in {
                             "deepseek_v4", "deepseek_v4_1", "minimax_m3", "minimax_m3_vl",
-                            # openpangu_v2: dynamic DSA top-k + growing conv
-                            # states — same mx.compile hazard class as M3 MSA
+                            # openpangu_v2 & ernie5_5: dynamic DSA top-k —
+                            # same mx.compile hazard class as M3 MSA
                             # (autodetect block above also forces JIT off).
                             "openpangu_v2",
+                            "ernie5_5",
                         }
                         # mx.compile-safety gate: the runtime refuses to
                         # compile MLLM (mlx-vlm streaming path) and hybrid
@@ -2360,6 +2497,9 @@ def serve_command(args):
                                 )
                 except Exception as _jit_e:
                     logger.debug(f"JANG-affine JIT auto-default skipped: {_jit_e}")
+    except MiniCPMCachePolicyError as e:
+        logger.error("MiniCPM cache policy rejected startup: %s", e)
+        raise SystemExit(2) from e
     except Exception as e:
         logger.debug(f"Registry auto-apply skipped: {e}")
         # The drift gate lives inside the block above, so a failure here can
@@ -2972,19 +3112,25 @@ def serve_command(args):
         print("Mode: Simple (maximum throughput)")
         # Warn about settings that require continuous batching
         ignored = []
-        if args.kv_cache_quantization != "none":
+        if args.kv_cache_quantization not in ("none", "fp8"):
             ignored.append(f"--kv-cache-quantization {args.kv_cache_quantization}")
+        elif args.kv_cache_quantization == "fp8":
+            print("KV cache quantization: fp8 (live native E4M3FN + Metal FP8 SDPA)")
         if args.use_paged_cache:
             ignored.append("--use-paged-cache")
-        if args.enable_prefix_cache and not args.disable_prefix_cache:
+        if args.enable_prefix_cache and not args.disable_prefix_cache and not _is_lyber_dfly:
             ignored.append("--enable-prefix-cache")
         if ignored:
             print(f"  NOTE: These settings require --continuous-batching and will be ignored: {', '.join(ignored)}")
 
-    # --dspark on/off overrides the bundle's speculative.default stamp (read by models/mllm._load_dspark_runtime).
-    _dspark_mode = getattr(args, "dspark", "auto")
-    if _dspark_mode in ("on", "off"):
-        os.environ["VMLX_DSPARK"] = "1" if _dspark_mode == "on" else "0"
+    export_dspark_choice(args)
+    if _is_lyber_dfly:
+        if args.dfly2_verify:
+            os.environ["VMLX_DSPARK_VERIFY"] = args.dfly2_verify
+        from .models.lyber_hy4.runtime import configure_cache
+
+        configure_cache(args, ssd_enabled=_block_disk_explicit is not False,
+                        disk_bytes=int(resolve_block_disk_cache_max_gb(args) * 1024**3))
     # DSpark (a drafter shipped inside the bundle, loaded with the model): its multi-turn session tier lives in the
     # same managed SSD pool and budget as the block cache; off with --disable-block-disk-cache (dspark/session.py).
     try:
@@ -3254,21 +3400,30 @@ def bench_command(args):
     # mlxstudio#138: mirror serve_command's explicit-pass detection so bench
     # also disables JANG-calibrated TurboQuant when the user passes
     # --kv-cache-quantization explicitly.
+    _bench_fp8_kv = str(getattr(args, "fp8_kv_cache", None) or "").strip().lower()
+    if _bench_fp8_kv == "on":
+        args.kv_cache_quantization = "fp8"
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+    elif _bench_fp8_kv == "off":
+        os.environ["VMLX_FP8_KV_DISABLE"] = "1"
+        if getattr(args, "kv_cache_quantization", None) == "fp8":
+            args.kv_cache_quantization = "none"
+    elif _bench_fp8_kv == "auto":
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+
     if args.kv_cache_quantization is None:
-        # 2026-08-21: match serve_command exactly. serve stores FULL PRECISION
-        # for every family, so a bench that defaulted to q4 measured a codec
-        # production no longer uses -- and the whole point of benching is to
-        # predict what users will see. Same env override for diagnostics.
         args.kv_cache_quantization = os.environ.get(
             "VMLX_DEFAULT_KV_CACHE_QUANTIZATION", "none"
         )
-        if args.kv_cache_quantization not in ("none", "q4", "q8"):
+        if args.kv_cache_quantization not in ("none", "q4", "q8", "fp8"):
             print(
                 "Invalid VMLX_DEFAULT_KV_CACHE_QUANTIZATION="
                 f"{args.kv_cache_quantization!r}; using none"
             )
             args.kv_cache_quantization = "none"
         args.kv_cache_quantization_explicit = False
+        if args.kv_cache_quantization == "fp8":
+            os.environ["VMLX_KV_CACHE_QUANT"] = "fp8"
         args.generic_tq_diagnostic_opt_in = (
             _configure_generic_tq_diagnostic_policy(logger)
         )
@@ -3277,17 +3432,22 @@ def bench_command(args):
         args.generic_tq_diagnostic_opt_in = False
         os.environ["VMLX_DISABLE_TQ_KV"] = "1"
         os.environ.pop("VMLX_FORCE_TQ_AUTO", None)
+        os.environ["VMLX_KV_CACHE_QUANT"] = str(args.kv_cache_quantization)
 
     _is_dsv4_model = False
     try:
         from .model_config_registry import get_model_config_registry
 
         _mc = get_model_config_registry().lookup(args.model)
+        _apply_minicpm_cache_policy(args, _mc, logger)
         if _mc.family_name == "deepseek_v4":
             _is_dsv4_model = True
             _apply_dsv4_runtime_policy(args, logger, clamp_max_num_seqs=True)
         elif _mc.family_name == "deepseek_v4_1":
             _apply_dsv41_runtime_policy(args, logger)
+    except MiniCPMCachePolicyError as exc:
+        print(f"ERROR: MiniCPM cache policy rejected benchmark: {exc}")
+        raise SystemExit(2) from exc
     except Exception as exc:
         logger.debug("Bench model runtime policy lookup failed: %s", exc)
 
@@ -4142,20 +4302,25 @@ Examples:
     # silently shadows the requested q4/q8 because BatchGenerator goes
     # through the patched model.make_cache().
     serve_parser.add_argument(
+        "--fp8-kv-cache",
+        type=str,
+        default=None,
+        choices=["auto", "on", "off"],
+        help="Live native E4M3FN FP8 KV cache + fused Metal FP8 SDPA: "
+             "auto = enable automatically when checkpoint declares FP8 KV scales; "
+             "on = enable for any compatible KV/RotatingKV/hybrid-SSM model (~1.94x smaller KV, faster decode/verify); "
+             "off = keep full BF16/FP16 KV even on FP8-KV checkpoints.",
+    )
+    serve_parser.add_argument(
         "--kv-cache-quantization",
         type=str,
         default=None,
-        choices=["none", "q4", "q8"],
-        help="Optionally encode generic stored KV for diagnostics. "
-             "q8 = 8-bit (minimal quality loss, ~2x savings). "
-             "q4 = 4-bit (slight quality loss, ~4x savings). "
-             "Cache is stored compressed but decompressed for generation (no inference slowdown). "
-             "Requires --continuous-batching. Omitting this flag uses production auto "
-             "mode: the architecture's native live cache objects and native SSD "
-             "representation, with no generic TurboQuant replacement or added "
-             "stored codec. Passing the flag explicitly disables loader-level "
-             "TurboQuant so the requested diagnostic stored codec is the only "
-             "added codec. (default: native)",
+        choices=["none", "q4", "q8", "fp8"],
+        help="KV cache quantization mode: "
+             "fp8 = live native E4M3FN FP8 KV cache + fused Metal FP8 SDPA (~1.94x smaller RAM & SSD, faster long-context decode/verify, works in both Simple and Continuous Batching modes, hybrid-SSM & VLM safe). "
+             "q8 = 8-bit stored prefix KV (~2x stored savings). "
+             "q4 = 4-bit stored prefix KV (~4x stored savings). "
+             "Omitting this flag uses production auto mode.",
     )
     serve_parser.add_argument(
         "--kv-cache-group-size",
@@ -4589,12 +4754,20 @@ Examples:
              "(<bundle>/dflash2) and use the bundle's native MTP instead.",
     )
     serve_parser.add_argument(
+        "--dfly2-verify", choices=("exact", "fast"),
+        help="Lyber HY4 DFly2 verifier: exact checks one target row at a time (default); "
+             "fast verifies a block at once and can change greedy tokens.",
+    )
+    serve_parser.add_argument(
         "--dspark",
         choices=("auto", "on", "off"),
         default="auto",
-        help="DSpark drafter shipped inside the bundle (<bundle>/dspark, MiniCPM-V-4.7 / Naive N0.5): auto / on = use "
-             "it whenever the bundle ships one (a bundle without it serves AR), off = AR only. Runs on the "
-             "single-request lane (--no-continuous-batching); text, image and video requests.",
+        help="DSpark drafter shipped inside the bundle (<bundle>/dspark, MiniCPM-V-4.7 / Naive N0.5 / MiniMax-M3.1 / "
+             "DeepSeek-V4.1): auto / on = use it whenever the bundle ships one (a bundle without it serves AR), "
+             "off = AR only. MiniCPM runs on the single-request lane (--no-continuous-batching; text, image and video "
+             "requests); MiniMax-M3.1 and DeepSeek-V4.1 run on the engine's single-sequence lane (text requests). "
+             "For DeepSeek-V4.1 an explicit on / off outranks the diagnostic VMLX_DSV41_DSPARK lever. "
+             "Adaptive picks the draft width.",
     )
     serve_parser.add_argument(
         "--num-draft-tokens",
@@ -4689,6 +4862,12 @@ Examples:
     # Bench command
     bench_parser = subparsers.add_parser("bench", help="Run benchmark")
     bench_parser.add_argument("model", type=str, help="Model to benchmark")
+    bench_parser.add_argument(
+        "--model-family",
+        type=str,
+        default=None,
+        help="Manually force the model family, matching the serve command.",
+    )
     bench_parser.add_argument(
         "--num-prompts", type=int, default=10, help="Number of prompts"
     )
@@ -4795,13 +4974,18 @@ Examples:
     )
     # KV cache quantization (mlxstudio#138: see serve_parser block for rationale)
     bench_parser.add_argument(
+        "--fp8-kv-cache",
+        type=str,
+        default=None,
+        choices=["auto", "on", "off"],
+        help="Live native E4M3FN FP8 KV cache mode: auto, on, or off.",
+    )
+    bench_parser.add_argument(
         "--kv-cache-quantization",
         type=str,
         default=None,
-        choices=["none", "q4", "q8"],
-        help="Optionally encode generic stored KV for diagnostics. q8=8-bit, q4=4-bit. "
-             "Passing this flag explicitly disables loader-level TurboQuant KV. "
-             "Omitting it preserves architecture-native live and stored cache state.",
+        choices=["none", "q4", "q8", "fp8"],
+        help="KV cache quantization: fp8 (live native E4M3FN + Metal FP8 SDPA), q8, q4, or none.",
     )
     bench_parser.add_argument(
         "--kv-cache-group-size",

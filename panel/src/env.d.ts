@@ -25,7 +25,7 @@ declare global {
         ) => Promise<{ success: boolean }>;
         browseDirectory: () => Promise<{ canceled: boolean; path?: string }>;
         classifyDflash2: (path?: string) => Promise<boolean>
-        dsparkDrafter?: (bundlePath?: string) => Promise<{ name: string; path: string; default: boolean } | null>
+        dsparkDrafter?: (bundlePath?: string) => Promise<{ name: string; path: string; default: boolean; textLane?: boolean } | null>
         dflash2Drafters: (bundlePath?: string, scanLibrary?: boolean) => Promise<Array<{ name: string; path: string; bundled?: boolean }>>
         detectConfig: (modelPath: string) => Promise<{
           nativeGlmSsd?: boolean
@@ -50,6 +50,8 @@ declare global {
           forceTextOnly?: boolean;
           runtimeModalities?: string[];
           isTurboQuant?: boolean;
+          fp8AttentionKv?: boolean;
+          fp8WeightScheme?: string;
           quantizationLabel?: string;
           nativeMtp?: {
             supported?: boolean;
@@ -166,7 +168,7 @@ declare global {
         onDownloadError: (callback: (data: any) => void) => () => void;
         startDownload: (
           repoId: string,
-        ) => Promise<{ status: string; path?: string; error?: string }>;
+        ) => Promise<{ status: string; jobId?: string; path?: string; error?: string }>;
         checkImageModel: (
           modelName: string,
           quantize?: number,

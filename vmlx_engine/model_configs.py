@@ -97,6 +97,35 @@ def register_all(registry=None):
             registry.register(config)
             existing.add(config.family_name)
 
+    # ERNIE 5.5 Flash (`ernie5_5_moe`): 43-layer hybrid HCA (local sliding 128
+    # + 128x pooled KV) and sparse MLA-DSA + mHC hyper-connections + LatentMoE.
+    # Uses `<ernie:think>...</ernie:think>` reasoning tags, `<ernie:tool_call>`
+    # invoke/parameter XML tool calls, and optional bundled JANGH3 DSpark.
+    _register(
+        ModelConfig(
+            family_name="ernie5_5",
+            model_types=["ernie5_5_moe"],
+            cache_type="kv",
+            cache_subtype="ernie_hca_mla",
+            eos_tokens=["<|ernie:im_end|>", "<|ERNIE_MASK|>"],
+            tool_parser="ernie",
+            reasoning_parser="ernie",
+            think_in_template=True,
+            supports_thinking=True,
+            supports_instruct_mode=True,
+            supported_reasoning_efforts=["low", "medium", "high"],
+            supports_native_tools=True,
+            is_mllm=False,
+            architecture_hints={
+                "default_enable_thinking": True,
+                "default_reasoning_effort": "high",
+                "eos_token_ids": [2, 8],
+                "paged_ram_default": False,
+            },
+            priority=3,
+        )
+    )
+
     # ZAYA (Zyphra) — CCA attention + top-1 MoE.
     #
     # ZAYA is reasoning-capable, and the qwen3 parser extracts generated
@@ -1007,6 +1036,29 @@ def register_all(registry=None):
         )
     )
 
+    # ── Ling-3.2-Air / BailingMoeV3-VL (`bailing_moe_v3_vl`) ──
+    # Hybrid 35 KDA + 7 absorbed MLA + 27-layer `qwen3_moe_vit` vision tower +
+    # Layer-42 Native MTP head (`model.layers.42.*`).
+    # Chat template (`chat_template.jinja`) opens `<think>` by default when
+    # `enable_thinking=True` (`detailed thinking on`), emits `<think></think>`
+    # when `enable_thinking=False` (`detailed thinking off`), preserves assistant
+    # `<think>...</think>` across multi-step tool continuations (`preserve_thinking=True`),
+    # and formats tool calls in GLM-4.7 XML (`<tool_call>fn\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>`).
+    _register(
+        ModelConfig(
+            family_name="ling3_vl",
+            model_types=["bailing_moe_v3_vl"],
+            cache_type="hybrid",
+            is_mllm=True,
+            eos_tokens=["<|role_end|>", "<|endoftext|>"],
+            tool_parser="glm47",
+            reasoning_parser="qwen3",
+            think_in_template=True,
+            supports_thinking=True,
+            priority=5,
+        )
+    )
+
     # ── GLM family (CRITICAL: different reasoning parsers per variant) ──
 
     # GPT-OSS: Harmony <|channel|> protocol reasoning
@@ -1140,6 +1192,29 @@ def register_all(registry=None):
         )
     )
 
+    # Ripple (ricursive): mixed sliding/full KV, JSON tool calls inside <tool_call>, model-decided reasoning (the template
+    # ends at the assistant header and the model opens <think> itself when it reasons).
+    _register(
+        ModelConfig(
+            family_name="ricursive",
+            model_types=["ricursive"],
+            cache_type="kv",
+            eos_tokens=["<|im_end|>", "<|endoftext|>"],
+            tool_parser="hermes",
+            reasoning_parser="qwen3",
+            think_in_template=False,
+            supports_thinking=True,
+            # The model decides per turn whether to reason and the template renders no effort level: none advertised.
+            # supports_instruct_mode stays unset on purpose: False would turn a client's enable_thinking=false (which
+            # the template simply ignores) into an HTTP 400.
+            supported_reasoning_efforts=[],
+            supports_native_tools=True,
+            preserve_native_tool_format=True,
+            is_mllm=False,
+            priority=4,
+        )
+    )
+
     # ── Gemma family ──
 
     _register(
@@ -1212,6 +1287,24 @@ def register_all(registry=None):
             ],
             is_mllm=True,
             architecture_hints={"inject_pixel_values": True},
+            priority=5,
+        )
+    )
+
+    _register(
+        ModelConfig(
+            family_name="inkling2_loop",
+            model_types=["inkling2_loop", "inkling2_loop_text"],
+            cache_type="hybrid",
+            tool_parser="inkling",
+            supports_native_tools=True,
+            preserve_native_tool_format=True,
+            reasoning_parser="inkling",
+            supports_thinking=True,
+            supports_instruct_mode=False,
+            supported_reasoning_efforts=["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            eos_tokens=["<|content_model_end_sampling|>"],
+            is_mllm=True,
             priority=5,
         )
     )
@@ -1640,6 +1733,27 @@ def register_all(registry=None):
 
     _register(
         ModelConfig(
+            family_name="minicpm",
+            model_types=["minicpm"],
+            cache_type="kv",
+            tool_parser=None,
+            supports_native_tools=False,
+            reasoning_parser=None,
+            supports_thinking=False,
+            is_mllm=False,
+            architecture_hints={
+                "attention_arch": "full_attention_kv",
+                "live_turboquant_default": False,
+                "blocked_kv_cache_storage_quantizations": ["q4", "q8"],
+                "chat_encode_add_special_tokens": True,
+            },
+            priority=20,
+            description="MiniCPM text",
+        )
+    )
+
+    _register(
+        ModelConfig(
             family_name="minicpm_v",
             model_types=["minicpmv"],
             cache_type="kv",
@@ -1745,7 +1859,7 @@ def register_all(registry=None):
     #     route_norm=True, router_scaling_factor=2.826.
     #   - Cache: standard causal KV. NOT MLA, NOT SSM hybrid, NOT CCA, NOT VL.
     #   - MTP: `num_nextn_predict_layers=1`. The native runtime IS implemented
-    #     (jang_tools.hy3 Hy3MTPLayer + patches/mlx_lm_mtp/hy_v3_model.py) and
+    #     (jang_tools.hy3 Hy3MTPLayer + text_mtp/hy3_family.py) and
     #     correct, but OFF for Hy3-JANG_2L via `runtime.native_mtp_blocked`.
     #     Footprint-controlled A/B (head loaded in both arms): depth-1 MTP nets
     #     ~-3%. The verify forward is the floor — a 2-token verify costs 1.36x a
@@ -1797,6 +1911,62 @@ def register_all(registry=None):
             supports_thinking=True,
             supports_native_tools=True,
             priority=20,
+        )
+    )
+
+    # ── Hunyuan / Tencent Hy4-flash (model_type=hy_v4_flash) ──
+    # 220B total / 12B active LatentMoE + disk-backed Engram (63.4B) + 12 DSA IndexPool
+    # + 30 SWA Gated MLA + 4-stream iHC + inline 5-layer Adaptive DFly2.
+    _register(
+        ModelConfig(
+            family_name="hy_v4_flash",
+            model_types=["hy_v4_flash"],
+            cache_type="kv",
+            eos_tokens=[
+                "<｜hy_end:opensource｜>",
+                "<｜hy_end｜>",
+            ],
+            tool_parser="hunyuan",
+            reasoning_parser="hy4",
+            think_in_template=True,
+            supports_thinking=True,
+            supports_instruct_mode=True,
+            supported_reasoning_efforts=["high"],
+            supports_native_tools=True,
+            architecture_hints={
+                "default_enable_thinking": True,
+                "default_reasoning_effort": "high",
+                "paged_ram_default": False,
+            },
+            priority=15,
+        )
+    )
+
+    # ── Lyber HY4 MXFP4 (model_type=lyber_hy4_text) ──
+    # 770B total / 49B active 78-layer 256-expert MXFP4 MoE + Gated MLA + 4-stream iHC
+    # + full/shared DSA sparse indexer + optional bundled 5-layer DFly2 V2 drafter.
+    _register(
+        ModelConfig(
+            family_name="lyber_hy4",
+            model_types=["lyber_hy4_text"],
+            cache_type="kv",
+            eos_tokens=[
+                "<｜hy_end:opensource｜>",
+                "<｜hy_end｜>",
+            ],
+            tool_parser="hunyuan",
+            reasoning_parser="hy4",
+            think_in_template=True,
+            supports_thinking=True,
+            supports_instruct_mode=True,
+            supported_reasoning_efforts=["high"],
+            supports_native_tools=True,
+            architecture_hints={
+                "default_enable_thinking": True,
+                "default_reasoning_effort": "high",
+                "paged_ram_default": False,
+            },
+            priority=15,
         )
     )
 

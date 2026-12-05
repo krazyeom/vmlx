@@ -850,11 +850,16 @@ def _vlm_quant_module_path_candidates(module_path: str, model_type: str = "") ->
     if module_path.endswith("lm_head") or "language_model.lm_head" in module_path:
         candidates.add("lm_head")
 
-    if str(model_type or "").lower() == "glm5_next":
+    if str(model_type or "").lower() in {"glm5_next", "inkling2_loop", "bailing_moe_v3_vl"}:
         if module_path.startswith("language_model.model."):
             candidates.add(
                 module_path.replace("language_model.model.", "model.", 1)
             )
+    if str(model_type or "").lower() == "bailing_moe_v3_vl":
+        if module_path.startswith("vision_tower."):
+            candidates.add(module_path.replace("vision_tower.", "model.visual.", 1))
+            candidates.add(module_path.replace("vision_tower.", "visual.", 1))
+    if str(model_type or "").lower() == "glm5_next":
         if module_path.startswith("language_model.mtp."):
             candidates.add(
                 module_path.replace("language_model.mtp.", "model.layers.45.", 1)
@@ -1563,6 +1568,24 @@ def _build_dots3_note_vlm_processor(path: Path, eos_token_id=None, model=None):
     return processor
 
 
+def _build_bailing_moe_v3_vl_processor(path: Path, eos_token_id=None, model=None):
+    """Build BailingMM2Processor (`bailing_moe_v3_vl`) without torch/torchvision or remote code."""
+    from ..models.bailing_moe_v3_vl.processing import BailingMM2Processor
+    from ..models.bailing_moe_v3_vl.register import register_bailing_moe_v3_vl_runtime
+
+    register_bailing_moe_v3_vl_runtime()
+    if eos_token_id is None and model is not None:
+        eos_ids = _resolve_vlm_processor_eos_token_ids(path, model)
+        eos_token_id = (
+            eos_ids
+            if len(eos_ids) > 1
+            else (eos_ids[0] if eos_ids else getattr(getattr(model, "config", None), "eos_token_id", None))
+        )
+    processor = BailingMM2Processor.from_local_bundle(path, eos_token_id=eos_token_id)
+    _attach_vlm_detokenizer_and_stopping(processor, path, eos_token_id=eos_token_id)
+    return processor
+
+
 def _load_jang_vlm_processor(path: Path, model):
     """Load a VLM processor while preserving local model-family overrides."""
     from mlx_vlm.utils import load_image_processor, load_processor
@@ -1588,6 +1611,11 @@ def _load_jang_vlm_processor(path: Path, model):
 
     if model_type == "dots3_note":
         return _build_dots3_note_vlm_processor(
+            processor_path, eos_token_id=eos_token_id, model=model
+        )
+
+    if model_type == "bailing_moe_v3_vl":
+        return _build_bailing_moe_v3_vl_processor(
             processor_path, eos_token_id=eos_token_id, model=model
         )
 
@@ -1866,6 +1894,16 @@ def _read_hf_config(path: Path) -> dict:
     return {}
 
 
+def _apply_minicpm_config_defaults(config: dict, jang_cfg: dict) -> None:
+    """Supply defaults omitted by authoritative MiniCPM configs in memory."""
+    capabilities = jang_cfg.get("capabilities") or {}
+    stamped_family = str(capabilities.get("family", "")).lower()
+    model_type = str(config.get("model_type", "")).lower()
+    if model_type == "minicpm" or (not model_type and stamped_family == "minicpm"):
+        config.setdefault("model_type", "minicpm")
+        config.setdefault("rope_theta", 10_000.0)
+
+
 def _is_zaya_bundle(path: Path, jang_cfg: dict | None = None) -> bool:
     """Return True for Zyphra/ZAYA bundles without loading weights."""
     cfg = _read_hf_config(path)
@@ -2021,6 +2059,16 @@ def _ensure_jang_family_runtime_supported(path: Path, config: dict | None) -> No
     from ..models.spark2_5 import ensure_spark2_5_runtime_registered
 
     ensure_spark2_5_runtime_registered(path, config=config)
+    from ..models.ricursive import ensure_ricursive_runtime_registered
+
+    ensure_ricursive_runtime_registered(path, config=config)
+
+    if "minimax_m3_vl" in model_types:
+        # vMLX-owned runtime installed as mlx_lm.models.minimax_m3_vl (the CLI registers it at startup too; this covers
+        # direct load_jang_model callers). Idempotent; defers to an upstream package when one exists.
+        from ..models.minimax_m3.minimax_m3_register import register_minimax_m3_runtime
+
+        register_minimax_m3_runtime()
 
     if "naive_n05_flash" in model_types:
         from ..models.naive_n05_flash.register import register_naive_n05_flash_runtime
@@ -2114,7 +2162,21 @@ def _ensure_jang_family_runtime_supported(path: Path, config: dict | None) -> No
                 exc,
             )
 
-    if "bailing_hybrid" in model_types:
+    if "bailing_moe_v3_vl" in model_types:
+        try:
+            from vmlx_engine.models.bailing_moe_v3_vl.register import (
+                register_bailing_moe_v3_vl_runtime,
+            )
+
+            register_bailing_moe_v3_vl_runtime()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Ling-3.2-Air (bailing_moe_v3_vl) bundle at {path} requires the "
+                f"vendored vmlx_engine/models/bailing_moe_v3_vl runtime, but "
+                f"registration failed: {exc}"
+            ) from exc
+
+    elif "bailing_hybrid" in model_types:
         try:
             _import_required_jang_runtime(
                 "mlx_lm.models.bailing_hybrid",
@@ -2794,6 +2856,7 @@ def _load_codebook_vq_model(
     )
 
     _chunked_eval_params(model)
+    model.eval()
 
     elapsed = time.perf_counter() - start
     source_model = _safe_source_model_name(jang_cfg)
@@ -3042,6 +3105,7 @@ def _load_jang_v2(
 
     start = time.perf_counter()
     config = load_config(path)
+    _apply_minicpm_config_defaults(config, jang_cfg)
     _normalize_gemma4_config_scalar_types(config)
     _ensure_jang_family_runtime_supported(path, config)
     _normalize_step3p7_model_type(config)
@@ -3280,6 +3344,7 @@ def _load_jang_v2(
                 logger.debug(traceback.format_exc())
 
             elapsed = time.perf_counter() - start
+            model.eval()
             actual_bits = (jang_cfg.get("quantization") or {}).get("actual_bits", 0)
             source_model = _safe_source_model_name(jang_cfg)
             logger.info(
@@ -4182,8 +4247,50 @@ def _load_jang_v2(
         f"JANG v2 loaded in {elapsed:.1f}s: {source_model} ({actual_bits:.1f}-bit avg)"
     )
 
-    tokenizer = load_tokenizer(path, eos_token_ids=config.get("eos_token_id", None))
+    tokenizer_options = {"eos_token_ids": config.get("eos_token_id")}
+    if _jang_effective_model_type(config) == "minicpm":
+        from transformers import PreTrainedConfig
+
+        _fix_minicpm_tied_output(model)
+        # The tokenizer carries its own local Llama class and template.
+        # Transformers cannot instantiate MiniCPM's LongRoPE model config
+        # here without remote code. The language model already used MLX-LM.
+        tokenizer_options["tokenizer_config_extra"] = {
+            "config": PreTrainedConfig(),
+            "trust_remote_code": False,
+        }
+    model.eval()
+    tokenizer = load_tokenizer(path, **tokenizer_options)
     return model, tokenizer
+
+
+def _fix_minicpm_tied_output(model) -> None:
+    from mlx.nn import Linear, QuantizedEmbedding
+    from mlx_lm.models.minicpm import Model
+
+    if type(model) is not Model:
+        return
+    embedding = model.model.embed_tokens
+    if not isinstance(embedding, QuantizedEmbedding):
+        return
+
+    hidden_scale = None
+    if not model.args.tie_word_embeddings:
+        head = model.get("lm_head")
+        # MiniCPM.sanitize aliases the embedding into a missing lm_head. Do
+        # not replace an independently stored projection.
+        if type(head) is not Linear or head.weight is not embedding.weight:
+            return
+        hidden_scale = model.args.hidden_size / model.args.dim_model_base
+
+    class MiniCPMWithQuantizedTiedOutput(Model):
+        def __call__(self, inputs, cache=None):
+            hidden = self.model(inputs, cache)
+            if hidden_scale is not None:
+                hidden = hidden / hidden_scale
+            return self.model.embed_tokens.as_linear(hidden)
+
+    model.__class__ = MiniCPMWithQuantizedTiedOutput
 
 
 def _load_jang_v2_vlm(
@@ -4375,13 +4482,12 @@ def _load_jang_v2_vlm(
         and _has_media
         and not _is_mxtq
         and not _qwen_vl_block
-        and not _native_mtp_vl_ready
     ):
         # GAP-A fix: the vMLX-owned qwen3_5_family runtime (router gates stay
-        # nn.Linear) plus the mlx_vlm_mtp patch suite (1D text-RoPE via
-        # _patch_attention_text_rope) resolve both original justifications for
-        # the affine text-only fallback (M-RoPE text-logit corruption plus the
-        # gate quant_predicate decode crash originally isolated at 80a62555f).
+        # nn.Linear, packed GDN recurrence, NAX fused prefill, hoisted M-RoPE)
+        # plus the mlx_vlm_mtp patch suite (idempotent per-module via
+        # _PATCHED_MODULES) work together for both regular and native-MTP VL
+        # bundles (including Bonsai 2.5 Ternary/1.75-bit).
         try:
             from ..models.qwen3_5_family import register_qwen3_5_family_runtime
             _vendored_qwen_vl_ready = bool(register_qwen3_5_family_runtime())
@@ -4415,8 +4521,18 @@ def _load_jang_v2_vlm(
     if _is_qwen_hybrid and _has_media and not _is_mxtq and _native_mtp_vl_ready:
         logger.info(
             "  Qwen3.5/3.6 native-MTP VL artifact detected by tensor metadata; "
-            "using the real mlx-vlm loader with vMLX MTP/VL runtime adapters."
+            "using %s with vMLX MTP/VL runtime adapters.",
+            "vMLX-owned qwen3_5_family VLM runtime"
+            if _vendored_qwen_vl_ready
+            else "stock mlx-vlm loader",
         )
+        # Re-apply per-module MTP patch so newly registered qwen3_5_family
+        # classes receive the native MTP head & 1D text-RoPE hooks.
+        try:
+            from ..patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_patch
+            apply_mlx_vlm_mtp_patch()
+        except Exception as _vlpe:
+            logger.warning("qwen native-MTP VL patch apply failed: %s", _vlpe)
     elif (
         _is_qwen_hybrid
         and _has_media
@@ -4555,14 +4671,34 @@ def _load_jang_v2_vlm(
         )
         setattr(_lang_for_rope, "_vmlx_force_text_rope_1d", force_text_rope_1d)
 
-    # Collect all weight keys to determine which layers to quantize
+    # Collect all weight keys without reading multi-GB shard payloads twice:
+    # prefer model.safetensors.index.json, otherwise parse only the 8-byte
+    # safetensors JSON header of each shard.
     weight_files = _get_v2_weight_files(path)
-    all_weight_keys = set()
-    for sf in weight_files:
-        data = mx.load(str(sf))
-        all_weight_keys.update(data.keys())
-        del data
-        gc.collect()
+    all_weight_keys: set[str] = set()
+    _index_file = path / "model.safetensors.index.json"
+    if _index_file.exists():
+        try:
+            _idx_data = json.loads(_index_file.read_text())
+            _wm = _idx_data.get("weight_map")
+            if isinstance(_wm, dict) and _wm:
+                all_weight_keys.update(_wm.keys())
+        except Exception:
+            pass
+    if not all_weight_keys:
+        import struct as _struct
+
+        for sf in weight_files:
+            try:
+                with open(sf, "rb") as _fh:
+                    _hdr_len = _struct.unpack("<Q", _fh.read(8))[0]
+                    _hdr = json.loads(_fh.read(_hdr_len))
+                all_weight_keys.update(k for k in _hdr.keys() if k != "__metadata__")
+            except Exception:
+                data = mx.load(str(sf))
+                all_weight_keys.update(data.keys())
+                del data
+                gc.collect()
 
     # MXTQ detection: check first shard for tq_packed keys (JANGTQ VLM support).
     # JANGTQ emits {"version":2, "weight_format":"mxtq"} and stores weights as
@@ -5218,6 +5354,22 @@ def _load_jang_v2_vlm(
 
         validate_complete_payload(model, _jangtq2_loaded_keys)
 
+    if config.get("model_type") == "inkling2_loop":
+        from mlx.utils import tree_flatten
+
+        expected = {key for key, _ in tree_flatten(model.parameters())}
+        missing = sorted(expected - _vlm_loaded_keys)
+        unexpected = sorted(_vlm_loaded_keys - expected)
+        if missing or unexpected:
+            raise ValueError(
+                f"Inkling Mini JANGH target weights differ from the runtime: "
+                f"missing={missing[:8]} ({len(missing)} total), "
+                f"unexpected={unexpected[:8]} ({len(unexpected)} total)"
+            )
+        from vmlx_engine.models.inkling2.jangh import prepare_jangh_decode
+
+        prepare_jangh_decode(model)
+
     if _ternary_packed_modules:
         if _ternary_packed_expanded_count != len(_ternary_packed_modules):
             raise RuntimeError(
@@ -5279,6 +5431,19 @@ def _load_jang_v2_vlm(
                 "retain native FP32; cache namespace isolated",
                 precision["signature"], precision["projections"],
                 precision["norms"], precision["convolutions"],
+            )
+        from .jang_hadamard import prepare_hadamard_projection_groups
+
+        _hgroups = prepare_hadamard_projection_groups(model)
+        if any(_hgroups.values()):
+            logger.info(
+                "JANG Hadamard sibling groups: attn_qkv=%d mlp_gate_up=%d "
+                "gdn_qkv_z=%d gdn_ba=%d conv1d_fp16=%d",
+                _hgroups.get("attn_qkv", 0),
+                _hgroups.get("mlp_gate_up", 0),
+                _hgroups.get("gdn_qkv_z", 0),
+                _hgroups.get("gdn_ba", 0),
+                _hgroups.get("conv1d_fp16", 0),
             )
 
     # bfloat16 for MLA models and 512+ expert models
@@ -5348,6 +5513,8 @@ def _load_jang_v2_vlm(
     except Exception as _audit_err:  # advisory only; never fail a load on the audit itself
         logger.debug("unloaded-parameter audit skipped: %s", _audit_err)
 
+    if hasattr(model, "eval") and callable(model.eval):
+        model.eval()
     return model, _load_jang_vlm_processor(path, model)
 
 
@@ -5624,7 +5791,18 @@ def load_jang_vlm_model(
         config_source = "config.json['jang_config']"
         embedded_config = True
     _ensure_zaya_runtime_supported(path, jang_cfg)
-    _ensure_jang_family_runtime_supported(path, _read_hf_config(path))
+    _vlm_hf_config = _read_hf_config(path)
+    _ensure_jang_family_runtime_supported(path, _vlm_hf_config)
+    # Inkling-2 JANGHT (routed banks each JANGT / JANGH / native NVFP4-MXFP8): its own loader. The all-JANGH bundle
+    # (no "jangt" block) keeps the generic route below.
+    if str(_vlm_hf_config.get("model_type", "")) == "inkling2_loop":
+        from ..models.inkling2.janght import is_janght_config, load_janght_inkling2
+
+        if is_janght_config(_vlm_hf_config):
+            from mlx_vlm.utils import load_config
+
+            logger.info("Inkling JANGHT bundle: per-unit routed formats")
+            return load_janght_inkling2(path, load_config(path))
     # Modern JANG writers emit {"version": 2, "weight_format": "...", ...} and
     # omit the legacy `format` field entirely. Accept native JANG weight formats
     # in addition to the {"format": "jang"|"jjqf"|"mxq"} legacy envelope.
@@ -5713,6 +5891,7 @@ def load_jang_model(
     jang_cfg = json.loads(config_path.read_text())
     _ensure_zaya_runtime_supported(path, jang_cfg)
     hf_config = _read_hf_config(path)
+    _apply_minicpm_config_defaults(hf_config, jang_cfg)
     _ensure_jang_family_runtime_supported(path, hf_config)
     # MiMo-V2.6 JANGHT (mixed JANGT/JANGH routed experts): its own loader, also on the text-only route.
     if str(hf_config.get("model_type", "")).lower() == "mimo_v2":
@@ -5720,6 +5899,27 @@ def load_jang_model(
         from ..models.mimo_v26_janght import is_janght_bundle, load_mimo_v26_janght_text
         if is_janght_bundle(read_mimo_v26_contract(path)):
             return load_mimo_v26_janght_text(path)
+
+    # ERNIE 5.5 Flash (ernie5_5_moe): native JANGHT2.4 + MXFP8 trunk + bundled DSpark drafter.
+    if str(hf_config.get("model_type", "")).lower() == "ernie5_5_moe":
+        from ..dspark.runtime import attach_text_lane
+        from ..models.ernie5_5_moe import load_ernie5_5_moe, load_ernie_tokenizer
+
+        model = load_ernie5_5_moe(path)
+        tokenizer = load_ernie_tokenizer(path)
+        attach_text_lane(model, path)
+        return model, tokenizer
+
+    # Hy4-flash (`hy_v4_flash`): native disk-backed Engram + MXFP4 LatentMoE + inline Adaptive DFly2.
+    if str(hf_config.get("model_type", "")).lower() == "hy_v4_flash":
+        from mlx_lm.tokenizer_utils import load as _mlx_load_tok
+        from ..dspark.runtime import attach_text_lane
+        from ..models.hy_v4_flash import load_hy_v4_flash
+
+        model = load_hy_v4_flash(path)
+        tokenizer = _mlx_load_tok(Path(path))
+        attach_text_lane(model, path)
+        return model, tokenizer
 
     def _finalize_loaded_jang(result):
         from .nanbeige_runtime import validate_nanbeige_loop_cache_contract
@@ -5840,6 +6040,7 @@ def _load_jang_v1(path: Path, jang_cfg: dict, config_path: Path):
     )
 
     config = load_config(path)
+    _apply_minicpm_config_defaults(config, jang_cfg)
     _normalize_gemma4_config_scalar_types(config)
     default_bits = _jang_default_bits(jang_cfg, [2, 4, 6, 8])
     config.pop("quantization", None)
@@ -5950,6 +6151,7 @@ def _load_jang_v1(path: Path, jang_cfg: dict, config_path: Path):
         f"{n_params / 1e9:.1f}B params, {actual_bits:.1f}-bit avg"
     )
 
+    model.eval()
     tokenizer = load_tokenizer(path, eos_token_ids=config.get("eos_token_id", None))
     return model, tokenizer
 
@@ -6084,6 +6286,8 @@ def _load_jang_v1_vlm(
     elapsed = time.perf_counter() - start
     logger.info(f"JANG v1 VLM loaded in {elapsed:.1f}s")
 
+    if hasattr(model, "eval") and callable(model.eval):
+        model.eval()
     return model, _load_jang_vlm_processor(path, model)
 
 
@@ -6666,6 +6870,9 @@ def _rebuild_minimax_m3_switch_experts(model, config: dict | None) -> int:
         text_cfg.get("intermediate_size") or config.get("intermediate_size") or 0
     )
 
+    from vmlx_engine.jangh.switch import TQSwitchLinear
+    from vmlx_engine.jangt.switch import JTSwitchLinear
+
     rebuilt = 0
     for name, module in list(model.named_modules()):
         if ".switch_mlp." not in name:
@@ -6673,6 +6880,8 @@ def _rebuild_minimax_m3_switch_experts(model, config: dict | None) -> int:
         proj_name = name.rsplit(".", 1)[-1]
         if proj_name not in {"gate_proj", "up_proj", "down_proj"}:
             continue
+        if isinstance(module, (JTSwitchLinear, TQSwitchLinear)):
+            continue                    # JANGHT units installed by the model (install_jangt): not affine stacks
         override = _minimax_m3_switch_quant_override(config, name)
         if override is None:
             continue

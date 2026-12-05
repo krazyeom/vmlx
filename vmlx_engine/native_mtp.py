@@ -72,18 +72,28 @@ _DISABLE_ENV_VALUES = {"0", "false", "FALSE", "no", "NO", "off", "OFF"}
 
 _FAMILY_ALIAS = {
     "qwen3_5_text": "qwen3_5",
+    "qwen3_5_vl": "qwen3_5",
     "qwen3_6": "qwen3_5",
     "qwen3_6_text": "qwen3_5",
+    "qwen3_6_vl": "qwen3_5",
+    "qwen3_6_moe": "qwen3_5_moe",
+    "qwen3_6_moe_text": "qwen3_5_moe",
+    "qwen3_8": "qwen3_5",
+    "qwen3_8_text": "qwen3_5",
+    "qwen3_8_vl": "qwen3_5",
+    "qwen3_8_moe": "qwen3_5_moe",
+    "qwen3_8_moe_text": "qwen3_5_moe",
     "qwen3_5_moe_text": "qwen3_5_moe",
     "qwen4_exp_text": "qwen4_exp",
+    "qwen4_exp_vl": "qwen4_exp",
+    "ling3_vl": "bailing_moe_v3_vl",
 }
 
-# Keep this narrow. The copied mlx-lm patch currently wires Qwen3.5/3.6 MTP
-# through GenerationBatch. DeepSeek-V4 has model-side code copied for later
-# work, but vMLX's DSV4 runtime uses a custom generator, so do not advertise
-# it as native-MTP active yet.
+# Keep this narrow. vmlx_engine/text_mtp wires these families through mlx-lm's
+# GenerationBatch (or their own MLLM lane). DeepSeek-V4 decodes through its own
+# DSV4BatchGenerator and has no native-MTP runtime, so it is not listed.
 # hy_v3 (Tencent Hy3): model-side hooks live in jang_tools.hy3.model
-# (Hy3MTPLayer + mtp_forward/make_mtp_cache); patches/mlx_lm_mtp/hy_v3_model.py
+# (Hy3MTPLayer + mtp_forward/make_mtp_cache); text_mtp/hy3_family.py
 # gates head attachment. Bundle ships the DSV3-style head as mtp.0.* tensors.
 _RUNTIME_SUPPORTED_FAMILIES = {
     "qwen3_5",
@@ -94,6 +104,9 @@ _RUNTIME_SUPPORTED_FAMILIES = {
     # hidden handoff, KDA accepted-prefix snapshots, and trimmable MLA cache.
     # It runs through the same GenerationBatch verifier as Qwen.
     "glm5_next",
+    # bailing_moe_v3_vl (Ling-3.2-Air): native Layer-42 MTP head with post-norm
+    # hidden handoff, O(1) Ling32KDACache speculative rollback, and absorbed MLA.
+    "bailing_moe_v3_vl",
     # dots3_note: the vendored runtime exposes the full contract (non-null
     # mtp module = SWA-geometry layer 46, mtp_forward with recursive
     # drafting through the DEDICATED model.mtp.embed_tokens table,
@@ -250,23 +263,20 @@ def _normalize_family(name: str | None) -> str | None:
 
 
 def _bundle_name_declares_mtp(bundle_path: str | Path | None) -> bool:
-    """Return whether the user-facing bundle name explicitly opts into MTP.
+    """Never infer MTP capability from folder/model naming (strictly zero name regex).
 
-    Some upstream architecture configs retain ``mtp_num_hidden_layers`` even
-    when a converted runtime bundle intentionally does not ship an MTP head.
-    Treat that nested field as an architecture hint unless the bundle name,
-    JANG runtime sidecar, or tensor index independently declares MTP.
+    Authoritative MTP declaration comes exclusively from ``config.json``,
+    ``jang_config.json``, ``model.safetensors.index.json``, and safetensors headers.
     """
-    if not bundle_path:
-        return False
-    name = Path(bundle_path).name
-    return bool(re.search(r"(?:^|[-_.])mtp(?:$|[-_.])", name, re.IGNORECASE))
+    _ = bundle_path
+    return False
 
 
 def _bundle_family(cfg: dict[str, Any], jang_cfg: dict[str, Any]) -> str | None:
     capabilities = jang_cfg.get("capabilities") or {}
     for raw in (
         capabilities.get("family") if isinstance(capabilities, dict) else None,
+        jang_cfg.get("architecture"),
         cfg.get("model_type"),
         (cfg.get("text_config") or {}).get("model_type")
         if isinstance(cfg.get("text_config"), dict)
@@ -935,6 +945,11 @@ def native_mtp_effective_depth(
         family = None
     if family == "hy_v3":
         return 1, "family_default:hy_v3"
+    if _normalize_family(family) == "bailing_moe_v3_vl":
+        # Rule 0: start at D1 on Ling-3.2-Air (d1 acceptance ~59-75%) while
+        # keeping adaptive_ceiling=3 so the promotion controller climbs D1->D2->D3
+        # on predictable code/JSON/math spans.
+        return 1, "family_default:bailing_moe_v3_vl"
     return max(1, min(native_mtp_max_depth(), depth)), source
 
 
@@ -964,7 +979,11 @@ def inspect_native_mtp_bundle(bundle_path: str | Path | None) -> dict[str, Any]:
     mtp_sidecar = jang_cfg.get("mtp") if isinstance(jang_cfg.get("mtp"), dict) else {}
     stamped_mtp_mode = str(mtp_sidecar.get("mtp_mode") or "").strip().lower()
     stamped_mtp_absent = stamped_mtp_mode in {"none", "absent", "disabled", "off"}
-    if mtp_sidecar.get("enabled") is False or mtp_sidecar.get("kept") is False:
+    if (
+        mtp_sidecar.get("enabled") is False
+        or mtp_sidecar.get("kept") is False
+        or mtp_sidecar.get("included") is False
+    ):
         drop_mtp = True
     if stamped_mtp_absent:
         drop_mtp = True
@@ -999,17 +1018,23 @@ def inspect_native_mtp_bundle(bundle_path: str | Path | None) -> dict[str, Any]:
         issues.append(weight_key_error)
     mtp_keys = _mtp_keys_from_weight_keys(weight_keys) if not weight_key_error else []
     glm_appended_layer_mtp = False
-    # glm5_next stores its MTP block as model.layers.<num_hidden_layers>.*
-    # (the block appended after the base stack), NOT under an `mtp.` prefix.
-    # Without this the tensor counter reports 0 on a preserved-MTP bundle and
-    # the status falsely reads "metadata_inconsistent" (mode=preserved_enabled
-    # vs 0 tensors). Count the layer-N block so health and the native runtime
-    # agree on the preserved draft head.
-    if family == "glm5_next" and not mtp_keys and not weight_key_error:
+    # glm5_next and bailing_moe_v3_vl store their MTP block as
+    # model.layers.<num_hidden_layers>.* (the block appended after the base
+    # stack), NOT under an `mtp.` prefix. Count the layer-N block so health and
+    # the native runtime agree on the preserved draft head.
+    if (
+        _normalize_family(family) in {"glm5_next", "bailing_moe_v3_vl"}
+        and not mtp_keys
+        and not weight_key_error
+    ):
         base_layers = (cfg.get("text_config") or cfg).get("num_hidden_layers")
         if isinstance(base_layers, int) and base_layers > 0:
             mtp_prefix = f"model.layers.{base_layers}."
-            mtp_keys = [k for k in weight_keys if str(k).startswith(mtp_prefix)]
+            mtp_keys = [
+                k
+                for k in weight_keys
+                if str(k).startswith((mtp_prefix, f"language_model.{mtp_prefix}"))
+            ]
             glm_appended_layer_mtp = bool(mtp_keys)
     has_mtp_tensors = bool(mtp_keys)
     indexed_layer_count = _mtp_layer_count_from_keys(mtp_keys)
@@ -1021,6 +1046,7 @@ def inspect_native_mtp_bundle(bundle_path: str | Path | None) -> dict[str, Any]:
         runtime_bundle_has_mtp is True
         or mtp_sidecar.get("enabled") is True
         or mtp_sidecar.get("kept") is True
+        or mtp_sidecar.get("included") is True
         or (jang_layers is not None and jang_layers > 0)
     )
     nested_architecture_hint_only = bool(
@@ -1249,19 +1275,19 @@ def inspect_native_mtp_bundle(bundle_path: str | Path | None) -> dict[str, Any]:
     }
 
 
-def _apply_mlx_lm_mtp_patch() -> bool:
-    from .patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+def _install_native_mtp_hooks() -> bool:
     from .patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_patch
+    from .text_mtp import install
 
-    lm_ok = apply_mlx_lm_mtp_patch()
+    lm_ok = install()
     vl_ok = apply_mlx_vlm_mtp_patch()
     return bool(lm_ok and vl_ok)
 
 
-def _set_mtp_active(active: bool) -> None:
-    from .patches.mlx_lm_mtp import set_mtp_active
+def _set_draft_head_loading(active: bool) -> None:
+    from .text_mtp import set_draft_head_loading
 
-    set_mtp_active(active)
+    set_draft_head_loading(active)
 
 
 def native_mtp_active_model_path() -> Path | None:
@@ -1281,7 +1307,7 @@ def deactivate_native_mtp() -> None:
     _ACTIVE_NATIVE_MTP_MODEL_PATH = None
     set_native_mtp_drafter_max_depth(None)
     try:
-        _set_mtp_active(False)
+        _set_draft_head_loading(False)
     except Exception:
         pass
     # Clear the published v3 bundle layer count, or the NEXT model loaded in
@@ -1333,8 +1359,8 @@ def maybe_apply_native_mtp(
     )
 
     if should_patch_for_sanitize:
-        if _apply_mlx_lm_mtp_patch():
-            _set_mtp_active(runtime_active)
+        if _install_native_mtp_hooks():
+            _set_draft_head_loading(runtime_active)
             _ACTIVE_NATIVE_MTP_MODEL_PATH = Path(model_path) if runtime_active else None
             # v3 capability-schema bundles declare the head in jang_config's
             # mtp block; publish the bundle-declared count for the qwen35_vl
@@ -1386,7 +1412,7 @@ def maybe_apply_native_mtp(
         else:
             _ACTIVE_NATIVE_MTP_MODEL_PATH = None
             try:
-                _set_mtp_active(False)
+                _set_draft_head_loading(False)
             except Exception:
                 pass
             status["runtime_available"] = False

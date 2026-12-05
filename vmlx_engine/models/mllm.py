@@ -44,7 +44,7 @@ _VLM_STREAM = None
 _VLM_STREAM_OWNER: int | None = None
 
 
-def _register_local_mlx_vlm_runtime_if_needed(model_path: str | Path) -> None:
+def _register_local_mlx_vlm_runtime_if_needed(model_path: str | Path) -> str | None:
     """Register vMLX-owned mlx-vlm model classes before stock mlx-vlm import.
 
     Some locally converted bundles use architectures that are not yet shipped
@@ -91,6 +91,15 @@ def _register_local_mlx_vlm_runtime_if_needed(model_path: str | Path) -> None:
         from .minicpmv4_7.register import register_minicpmv4_7_runtime
 
         register_minicpmv4_7_runtime()
+    if model_type == "inkling2_loop":
+        from .inkling2.loader import register_inkling2_runtime
+
+        register_inkling2_runtime()
+    if model_type == "bailing_moe_v3_vl":
+        from .bailing_moe_v3_vl.register import register_bailing_moe_v3_vl_runtime
+
+        register_bailing_moe_v3_vl_runtime()
+    return model_type
 
 
 def _register_step3p7_mlx_vlm_runtime() -> None:
@@ -574,6 +583,8 @@ def _dflash_target_lane_qmm(dflash2_enabled: bool, lm_type: str, is_mimo_v2: boo
         return False, "VMLX_LANE_QMM=0"
     if lm_type == "glm5_next":
         return False, "glm5_next keeps its native kernels"
+    if lm_type in {"inkling2", "inkling2_loop", "inkling2_loop_text"}:
+        return False, "inkling2 keeps its native packed affine multi-GEMV kernels"
     if lm_type in {"qwen3_5_moe", "qwen3_5_moe_text"} and os.environ.get(
         "VMLX_QWEN_MOE_LANE_QMM", "0"
     ).strip().lower() not in ("1", "on", "true", "yes"):
@@ -4492,16 +4503,13 @@ _DSPARK_MODEL_TYPES = {"minicpmv4_7"}
 def _config_declares_dspark(cfg: Any) -> bool:
     """openbmb MiniCPM-V-4.7 drafters (``Qwen3DSparkModel``, ``dflash_config.projector_type: dspark``) and
     SpecForge ``DSparkDraftModel``. Mirrors panel/src/main/dsparkBundle.ts::configDeclaresDspark."""
-    if not isinstance(cfg, dict):
-        return False
-    if any("dspark" in str(a).lower() for a in cfg.get("architectures") or []):
-        return True
-    projector = (cfg.get("dflash_config") or {}).get("projector_type") or cfg.get("projector_type")
-    return str(projector or "").lower() == "dspark"
+    from ..dspark.runtime import config_declares_dspark
+
+    return config_declares_dspark(cfg)
 
 
 def _load_dspark_runtime(model: Any, model_path: str | Path) -> dict | None:
-    """DSpark drafter for a bundle that declares it, or None.
+    """DSpark drafter for a multimodal bundle that ships it, or None (``vmlx_engine.dspark.runtime``).
 
     Contract: ``jang_config.json["speculative"] = {"method": "dspark",
     "drafter_path": "dspark"}`` (path relative to the bundle; default
@@ -4514,80 +4522,12 @@ def _load_dspark_runtime(model: Any, model_path: str | Path) -> dict | None:
     not don't use it"): a drafter directory present in the bundle (``<bundle>/dspark``, or the stamp's
     ``drafter_path``) is used by default; a bundle shipped without it serves AR (never an error, even when
     ``jang_config`` still declares DSpark). ``VMLX_DSPARK=0`` / ``serve --dspark off`` keeps the bundle on AR. The
-    stamp's ``speculative.default`` is informational only.
+    stamp's ``speculative.default`` is informational only. The draft width is Adaptive's per round up to the
+    verifier's full supported width; a ``speculative.max_draft`` stamp is advisory.
     """
-    override = os.environ.get("VMLX_DSPARK", "").strip().lower()
-    if override in {"0", "false", "off", "no"}:
-        return None
-    root = Path(model_path)
-    try:
-        cfg = json.loads((root / "config.json").read_text())
-    except Exception:
-        return None
-    if str(cfg.get("model_type", "")).lower() not in _DSPARK_MODEL_TYPES:
-        return None
-    spec = {}
-    stamp_path = root / "jang_config.json"
-    if stamp_path.is_file():
-        try:
-            spec = json.loads(stamp_path.read_text()).get("speculative") or {}
-        except Exception:
-            spec = {}
-    if spec and str(spec.get("method", "")).lower() not in ("", "dspark"):
-        return None
-    drafter_dir = root / str(spec.get("drafter_path") or "dspark")
-    if not (drafter_dir / "config.json").is_file():
-        if spec:
-            logger.info("DSpark declared in jang_config but the bundle ships no drafter (%s); serving AR", drafter_dir)
-        return None
-    # Same rule as the panel (dsparkBundle.configDeclaresDspark), which picks the single-request lane from it: a
-    # sidecar config that does not declare DSpark is not a DSpark drafter.
-    try:
-        dcfg_raw = json.loads((drafter_dir / "config.json").read_text())
-    except Exception:
-        dcfg_raw = {}
-    if not _config_declares_dspark(dcfg_raw):
-        logger.info("%s/config.json does not declare a DSpark drafter; serving AR", drafter_dir)
-        return None
-    from ..bundled_draft import validate_bundled_draft
+    from ..dspark.runtime import load_dspark_runtime
 
-    # Admit real, target-compatible weights before allocating a drafter or
-    # attaching hooks to the target. The caller retains ordinary decoding on
-    # failure; Electron uses the same header check for its default lane.
-    validate_bundled_draft(drafter_dir, root)
-    from ..dspark import load_drafter
-    from ..dspark.minicpm_target import MAX_VERIFY_ROWS, MiniCPMDSparkTarget
-
-    target = MiniCPMDSparkTarget(model)
-    drafter = load_drafter(drafter_dir)
-    text_cfg = cfg.get("text_config") or {}
-    dcfg = drafter.cfg
-    if int(dcfg["hidden_size"]) != int(text_cfg.get("hidden_size", -1)):
-        raise ValueError("DSpark drafter hidden_size does not match the target")
-    if int(dcfg["vocab_size"]) > int(text_cfg.get("vocab_size", 0)):
-        raise ValueError("DSpark drafter vocabulary is larger than the target's")
-    if max(drafter.target_layer_ids) >= int(text_cfg.get("num_hidden_layers", 0)):
-        raise ValueError("DSpark drafter taps layers the target does not have")
-    # Expose the verifier's full supported width. At the MoE sort threshold
-    # target.verify uses exact per-row expert calls; their higher cost is not
-    # a correctness ceiling. Per-round width choice and measured AR fallback
-    # own that cost decision. Neither a family preference nor a bundle stamp
-    # may turn it into a hard depth cap.
-    max_draft = MAX_VERIFY_ROWS - 1
-    if spec.get("max_draft") is not None:
-        try:
-            stamped = int(spec["max_draft"])
-        except (TypeError, ValueError):
-            stamped = None
-        if stamped is not None and stamped < max_draft:
-            logger.info("DSpark: bundle speculative.max_draft=%d is advisory; per-round width stays adaptive up to %d",
-                        stamped, max_draft)
-    logger.info(
-        "DSpark drafter loaded from %s: block %d, taps %s, max draft %d per round",
-        drafter_dir, drafter.block, drafter.target_layer_ids, max_draft,
-    )
-    return {"target": target, "drafter": drafter, "path": str(drafter_dir), "max_draft": max_draft,
-            "cost_per_row": float(spec.get("cost_per_row", 0.12))}
+    return load_dspark_runtime(model, model_path, model_types=_DSPARK_MODEL_TYPES)
 
 
 def _video_frames_as_native_clip(frames: list) -> "np.ndarray":
@@ -4640,6 +4580,8 @@ def _order_images_and_video_frames(chat_messages: list[dict], images: list, fram
 def _expand_video_placeholders_to_image_frames(
     chat_messages: list[dict],
     frame_counts: list[int],
+    *,
+    glm_timestamps: list[list[float]] | None = None,
 ) -> list[dict]:
     """Replace each video placeholder with N image placeholders.
 
@@ -4652,6 +4594,9 @@ def _expand_video_placeholders_to_image_frames(
         return chat_messages
 
     counts = iter(frame_counts)
+    if glm_timestamps is not None and len(glm_timestamps) != len(frame_counts):
+        raise ValueError("GLM video timestamps must match the clips")
+    timestamps = iter(glm_timestamps) if glm_timestamps is not None else None
     rewritten: list[dict] = []
     changed = False
     for msg in chat_messages:
@@ -4663,7 +4608,22 @@ def _expand_video_placeholders_to_image_frames(
         for part in content:
             if isinstance(part, dict) and part.get("type") == "video":
                 count = max(1, int(next(counts, 1) or 1))
-                new_content.extend({"type": "image"} for _ in range(count))
+                if timestamps is None:
+                    new_content.extend({"type": "image"} for _ in range(count))
+                else:
+                    times = next(timestamps)
+                    if len(times) != count or any(t is None or not np.isfinite(t) or t < 0 for t in times):
+                        raise ValueError("GLM sampled frames require matching finite nonnegative timestamps")
+                    # Match Glm5NextProcessor's preserve_frames prompt format.
+                    # The image lane already duplicates each moment within its
+                    # temporal patch; retain the clip boundaries and time axis too.
+                    new_content.append({"type": "text", "text": "<|begin_of_video|>"})
+                    for stamp in times:
+                        new_content.extend([
+                            {"type": "image"},
+                            {"type": "text", "text": f"{stamp:.1f} seconds"},
+                        ])
+                    new_content.append({"type": "text", "text": "<|end_of_video|>"})
                 changed = True
             else:
                 new_content.append(part)
@@ -4909,7 +4869,7 @@ class MLXMultimodalLM:
             self.model_name,
             allow_download=True,
         )
-        _register_local_mlx_vlm_runtime_if_needed(resolved_name)
+        resolved_model_type = _register_local_mlx_vlm_runtime_if_needed(resolved_name)
 
         def _finalize_loaded_model() -> None:
             """Finish loading on this same MLX-owning worker thread."""
@@ -4928,6 +4888,12 @@ class MLXMultimodalLM:
                 log=logger,
             )
             _set_vlm_inference_mode(self.model)
+            try:
+                from ..cache.fp8_kv_cache import install_fp8_kv_cache_on_model
+
+                install_fp8_kv_cache_on_model(self.model)
+            except Exception as _fp8_vlm_kv_err:
+                logger.debug("MLLM FP8 KV cache setup skipped: %s", _fp8_vlm_kv_err)
             # The text route runs the model's post-hydration acceleration hook
             # (projection grouping, fused-MoE registration) after inference
             # mode is set; the mllm route never did, so a VL GLM-5.3 session
@@ -5136,6 +5102,63 @@ class MLXMultimodalLM:
             from mlx_vlm.utils import load_config
 
             logger.info(f"Loading MLLM: {self.model_name}")
+            if resolved_model_type == "inkling2_loop":
+                from .inkling2.loader import load_native_inkling2
+
+                config = load_config(resolved_name)
+                self.model, self.processor = load_native_inkling2(
+                    Path(resolved_name), config
+                )
+                self.config = config
+                _finalize_loaded_model()
+                logger.info("Inkling Mini native packed target loaded: %s", self.model_name)
+                return
+
+            # Universal wide FP8 / FP8-attention / mixed FP8+MXFP4 / FP8+NVFP4 VLM path
+            try:
+                from ..utils.fp8_format_detector import inspect_fp8_and_mixed_checkpoint
+
+                _fp8_vlm_profile = inspect_fp8_and_mixed_checkpoint(resolved_name)
+            except Exception as _fp8_vlm_err:
+                logger.debug("MLLM FP8/mixed detection skipped: %s", _fp8_vlm_err)
+                _fp8_vlm_profile = None
+
+            if (
+                resolved_model_type == "bailing_moe_v3_vl"
+                and (
+                    _fp8_vlm_profile is None
+                    or (
+                        not _fp8_vlm_profile.has_fp8_attention_kv
+                        and "fp8" not in str(_fp8_vlm_profile.weight_scheme or "").lower()
+                    )
+                )
+            ):
+                from .bailing_moe_v3_vl.vlm import load_bailing_moe_v3_vl_sharded
+                from ..utils.jang_loader import _build_bailing_moe_v3_vl_processor
+
+                self.model, self.config = load_bailing_moe_v3_vl_sharded(resolved_name)
+                self.processor = _build_bailing_moe_v3_vl_processor(
+                    Path(resolved_name), model=self.model
+                )
+                _finalize_loaded_model()
+                logger.info("BailingMoeV3-VL native sharded MLLM loaded: %s", self.model_name)
+                return
+
+            if _fp8_vlm_profile is not None and _fp8_vlm_profile.needs_universal_fp8_loader:
+                from ..utils.fp8_loader import load_universal_fp8_vlm
+
+                logger.info(
+                    "Loading MLLM via universal FP8/mixed loader (scheme=%s, fp8_kv=%s)",
+                    _fp8_vlm_profile.weight_scheme,
+                    _fp8_vlm_profile.has_fp8_attention_kv,
+                )
+                self._patch_video_processor()
+                self.model, self.processor, self.config = load_universal_fp8_vlm(
+                    resolved_name, strict=False
+                )
+                _finalize_loaded_model()
+                logger.info("Universal FP8/mixed MLLM loaded: %s", self.model_name)
+                return
 
             # Bundled Python doesn't include torch/torchvision (~2GB). Preemptively
             # patch video processor loading and suppress warnings so models with
@@ -5316,7 +5339,8 @@ class MLXMultimodalLM:
         max_frames: int = MAX_FRAMES,
         controls: Any = None,
         frame_cap: int | None = None,
-    ) -> list[str]:
+        return_metadata: bool = False,
+    ) -> list[str] | tuple[list[str], list[dict]]:
         """
         Process video input and extract frames.
 
@@ -5338,11 +5362,13 @@ class MLXMultimodalLM:
         video_path = process_video_input(video_input)
 
         # Extract frames
-        frames = extract_video_frames_smart(
+        extracted = extract_video_frames_smart(
             video_path,
             fps=fps,
             max_frames=max_frames,
+            **({"return_metadata": True} if return_metadata else {}),
         )
+        frames, metadata = extracted if return_metadata else (extracted, None)
         # Every SimpleEngine video reaches the model as sampled frames sent as
         # images. Plan them exactly like the batched engine's frame fallback
         # (engine/batched.py): per-video frame cap (the request's image limit
@@ -5396,6 +5422,8 @@ class MLXMultimodalLM:
             pixel_ceiling=image_ceiling,
         )
         frames = subsample_frames_evenly(frames, plan.num_frames)
+        if metadata is not None:
+            metadata = subsample_frames_evenly(metadata, plan.num_frames)
         bounds = controls.fallback_bounds(
             default_long_edge=long_edge,
             num_frames=len(frames),
@@ -5414,7 +5442,8 @@ class MLXMultimodalLM:
             plan.expected_total, plan.budget if plan.budget is not None else "-",
             plan.met if plan.met is not None else "-", plan.reason,
         )
-        return save_frames_to_temp(frames)
+        paths = save_frames_to_temp(frames)
+        return (paths, metadata) if return_metadata else paths
 
     def _guard_simple_image_prefill(
         self,
@@ -7035,9 +7064,10 @@ class MLXMultimodalLM:
         import numpy as np
 
         from ..glm_dflash2 import is_glm5_next
+        from ..inkling_dflash2 import is_inkling2
 
         language_model = getattr(self.model, "language_model", None)
-        glm = is_glm5_next(self.model)
+        glm = is_glm5_next(self.model) or is_inkling2(self.model)
         if glm and (language_model is None or not hasattr(self.model, "get_input_embeddings")):
             return None
         if not glm and (
@@ -7106,11 +7136,9 @@ class MLXMultimodalLM:
                 int(v) for v in (getattr(config, "image_token_id", None), getattr(config, "video_token_id", None))
                 if v is not None
             }
-            video_start = getattr(config, "video_start_token_id", None)
             if (
                 extra.get("pixel_values_videos") is not None
                 or extra.get("video_grid_thw") is not None
-                or (video_start is not None and int(video_start) in tokens)
             ):
                 logger.info(
                     "DFlash2 media request on %s: GLM video in the conversation; native VLM path",
@@ -7400,6 +7428,7 @@ class MLXMultimodalLM:
             for chunk in iter_dspark(
                 target, drafter, prompt_ids, int(max_tokens), eos,
                 prefill_step=step, sampler=sampler, max_draft=runtime["max_draft"],
+                fixed_width=runtime.get("fixed_width"),
                 cost_per_row=runtime["cost_per_row"], stats=stats,
                 # AR steps when drafting measures slower (low-acceptance text); VMLX_DSPARK_AR_FALLBACK=0 = A/B off.
                 ar_fallback=ar_policy,
@@ -7479,14 +7508,14 @@ class MLXMultimodalLM:
         return draft if isinstance(draft, tuple) and len(draft) == 2 else None
 
     def _stream_mimo_dflash(self, formatted_prompt: str, max_tokens: int, temperature: float, kwargs: dict, *,
-                            draft, images: list, videos: list, audio: list):
+                            draft, images: list, videos: list, audio: list, video_timestamps=None):
         """MiMo-V2.6 DFlash lane for text, image, video and audio requests, streamed as MLLMOutput chunks.
 
         The generic routes failed every MiMo media request on this lane (2026-10-15 baseline): images reached the
         native mlx-vlm stream (no ``stopping_criteria`` on MiMo's tokenizer), videos were split into image frames
         against MiMo's video placeholder (count mismatch), audio arrived as decoded arrays (the MiMo processor takes
         files). Here MiMo's own processor builds the prompt ids and media rows exactly as the batched lane does
-        (videos by local path, sampled by the processor at 1 fps; audio by path), the omni model merges the vision /
+        (videos as the selected frames with decoder timestamps; audio by path), the omni model merges the vision /
         audio features (``get_input_embeddings``) and the lane prefills those embeddings, then drafts from the
         target's taps as for text. Media positions carry salted session-key ids (one digest per item: its pixel or
         audio-code rows), so a follow-up turn about the same media resumes past it and different media never match.
@@ -7516,7 +7545,7 @@ class MLXMultimodalLM:
         tokenizer = self.processor.tokenizer if hasattr(self.processor, "tokenizer") else self.processor
         has_media = bool(images or videos or audio)
         inputs = self.processor(formatted_prompt, images=list(images) or None, videos=list(videos) or None,
-                                audio=list(audio) or None)
+                                audio=list(audio) or None, video_timestamps=video_timestamps)
         prompt_ids = [int(t) for t in np.array(inputs["input_ids"])[0].tolist()]
         items = list(inputs.get("_vmlx_mimo26_media_items") or [])
         key_ids, media_end = list(prompt_ids), 0
@@ -7749,20 +7778,29 @@ class MLXMultimodalLM:
         video_fps = _video_controls.effective_fps() if _video_controls else DEFAULT_FPS
         video_max_frames = _video_controls.effective_max_frames() if _video_controls else MAX_FRAMES
         video_frame_counts: list[int] = []
-        for video_path in videos:
-            frames = self._prepare_video(
-                video_path, fps=video_fps, max_frames=video_max_frames, controls=_video_controls,
-                frame_cap=_simple_video_frame_cap(kwargs, len(videos), len(prepared_images)),
-            )
-            all_images.extend(frames)
-            video_frame_counts.append(len(frames))
-            video_frame_lists.append(list(frames))
-
         model_type = (
             str(self.config.get("model_type", "") or "").lower()
             if isinstance(self.config, dict)
             else str(getattr(self.config, "model_type", "") or "").lower()
         )
+        sampled_video_times = [] if (
+            model_type == "glm5_next" or getattr(self.model, "_mimo_v26_runtime", False)
+        ) else None
+        for video_path in videos:
+            prepared = self._prepare_video(
+                video_path, fps=video_fps, max_frames=video_max_frames, controls=_video_controls,
+                frame_cap=_simple_video_frame_cap(kwargs, len(videos), len(prepared_images)),
+                **({"return_metadata": True} if sampled_video_times is not None else {}),
+            )
+            if sampled_video_times is not None:
+                frames, metadata = prepared
+                sampled_video_times.append([item["timestamp_seconds"] for item in metadata])
+            else:
+                frames = prepared
+            all_images.extend(frames)
+            video_frame_counts.append(len(frames))
+            video_frame_lists.append(list(frames))
+
         if model_type in _VIDEO_FRAME_FALLBACK_MODEL_TYPES and video_frame_counts:
             ordered_media = _order_images_and_video_frames(chat_messages, prepared_images, video_frame_lists)
             if ordered_media is not None:
@@ -7772,6 +7810,7 @@ class MLXMultimodalLM:
             chat_messages = _expand_video_placeholders_to_image_frames(
                 chat_messages,
                 video_frame_counts,
+                glm_timestamps=sampled_video_times,
             )
         native_video_clips = None
         if model_type in _NATIVE_VIDEO_FRAME_MODEL_TYPES and video_frame_lists:
@@ -7835,7 +7874,8 @@ class MLXMultimodalLM:
         if _mimo_draft is not None or getattr(self.model, "_mimo_v26_runtime", False):
             yield from self._stream_mimo_dflash(
                 formatted_prompt, max_tokens, temperature, kwargs, draft=_mimo_draft, images=list(prepared_images),
-                videos=[process_video_input(v) for v in videos], audio=list(all_audio),
+                videos=[_video_frames_as_native_clip(frames) for frames in video_frame_lists],
+                audio=list(all_audio), video_timestamps=sampled_video_times,
             )
             return
 
@@ -7900,6 +7940,11 @@ class MLXMultimodalLM:
                 _is_glm_dflash2 = bool(_is_glm5_next(self.model))
             except Exception:
                 _is_glm_dflash2 = False
+            try:
+                from ..inkling_dflash2 import is_inkling2 as _is_inkling2
+                _is_inkling_dflash2 = bool(_is_inkling2(self.model))
+            except Exception:
+                _is_inkling_dflash2 = False
             logger.info(
                 "DFlash2 %s chat active for %s",
                 "media (VLM prefill, %d image(s)/frame(s))" % len(all_images) if _df2_media else "text",
@@ -7969,7 +8014,7 @@ class MLXMultimodalLM:
                     stats_logged = True
                     _spec_stats = {
                         "kind": "dflash2",
-                        "lane": "glm" if _is_glm_dflash2 else "qwen",
+                        "lane": "glm" if _is_glm_dflash2 else ("inkling2" if _is_inkling_dflash2 else "qwen"),
                         "cycles": cycles,
                         "emitted_per_cycle": round(mean_emitted, 3),
                         "drafted": proposed_draft,

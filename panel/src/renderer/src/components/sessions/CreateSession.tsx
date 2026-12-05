@@ -76,6 +76,8 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
   const [detectedReasoningParser, setDetectedReasoningParser] = useState<string | undefined>()
   const [detectedEnableAutoToolChoice, setDetectedEnableAutoToolChoice] = useState<boolean | undefined>()
   const [detectedIsTurboQuant, setDetectedIsTurboQuant] = useState<boolean>(false)
+  const [detectedFp8AttentionKv, setDetectedFp8AttentionKv] = useState<boolean>(false)
+  const [detectedFp8WeightScheme, setDetectedFp8WeightScheme] = useState<string | undefined>(undefined)
   const [detectedIsMultimodal, setDetectedIsMultimodal] = useState<boolean>(false)
   const [detectedForceTextOnly, setDetectedForceTextOnly] = useState<boolean>(false)
   const [detectedRuntimeModalities, setDetectedRuntimeModalities] = useState<string[] | undefined>(undefined)
@@ -150,18 +152,18 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
               ? detected.dsv4PoolQuantDefault
               : undefined)
           : prev.dsv4PoolQuant,
-        enablePrefixCache: detected?.family === 'openpangu_v2' || detected?.family === 'deepseek-v4' ? true : prev.enablePrefixCache,
+        enablePrefixCache: detected?.family === 'openpangu_v2' || detected?.family === 'ernie5_5' || detected?.family === 'hy4-flash' || detected?.family === 'deepseek-v4' ? true : prev.enablePrefixCache,
         // Paged RAM is retired product-wide. Detection remains informational;
         // it must not materialize a stale per-family capability into the form.
         usePagedCache: false,
-        enableDiskCache: detected?.family === 'openpangu_v2',
-        enableBlockDiskCache: detected?.family !== 'openpangu_v2',
+        enableDiskCache: detected?.family === 'openpangu_v2' || detected?.family === 'ernie5_5' || detected?.family === 'hy4-flash',
+        enableBlockDiskCache: detected?.family !== 'openpangu_v2' && detected?.family !== 'ernie5_5' && detected?.family !== 'hy4-flash',
         kvCacheQuantization: 'auto',
         pagedCacheBlockSize: detected?.family === 'deepseek-v4' ? DSV4_PAGED_CACHE_BLOCK_SIZE : prev.pagedCacheBlockSize,
         maxCacheBlocks: detected?.family === 'deepseek-v4' ? DSV4_MAX_CACHE_BLOCKS : prev.maxCacheBlocks,
         // Mirror the main-process family timeout bump (sessions.ts normalizer)
         // so the form displays the value launch will actually use.
-        timeout: ['deepseek-v4', 'minimax_m3', 'openpangu_v2'].includes(detected?.family) &&
+        timeout: ['deepseek-v4', 'minimax_m3', 'openpangu_v2', 'ernie5_5', 'hy4-flash'].includes(detected?.family) &&
           (prev.timeout == null || prev.timeout === 300)
           ? 900
           : prev.timeout,
@@ -180,6 +182,8 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
     setDetectedReasoningParser(detected?.reasoningParser)
     setDetectedEnableAutoToolChoice(detected?.enableAutoToolChoice)
     setDetectedIsTurboQuant(!!detected?.isTurboQuant)
+    setDetectedFp8AttentionKv(!!detected?.fp8AttentionKv)
+    setDetectedFp8WeightScheme(detected?.fp8WeightScheme)
     setDetectedIsMultimodal(!!detected?.isMultimodal)
     setDetectedForceTextOnly(!!detected?.forceTextOnly)
     setDetectedRuntimeModalities(Array.isArray(detected?.runtimeModalities) ? detected.runtimeModalities : undefined)
@@ -400,7 +404,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
         if (detected && detected.family !== 'unknown') {
           base.nativeMtpMode = resolveNativeMtpStartupMode(detected.family, undefined, detected.nativeMtp?.defaultMode)
           base.enableAutoToolChoice = undefined
-          if (['deepseek-v4', 'minimax_m3', 'openpangu_v2'].includes(detected.family)) {
+          if (['deepseek-v4', 'minimax_m3', 'openpangu_v2', 'ernie5_5', 'hy4-flash'].includes(detected.family)) {
             base.timeout = 900
           }
           if (typeof detected.recommendedPrefillStepSize === 'number') {
@@ -438,6 +442,8 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
           setDetectedArchitectureHints(detected.architectureHints)
           setDetectedNativeGlmSsd(detected.nativeGlmSsd === true)
           setDetectedIsTurboQuant(!!detected.isTurboQuant)
+          setDetectedFp8AttentionKv(!!(detected as any).fp8AttentionKv)
+          setDetectedFp8WeightScheme((detected as any).fp8WeightScheme)
           setDetectedIsMultimodal(!!detected.isMultimodal)
           setDetectedForceTextOnly(!!detected.forceTextOnly)
           setDetectedRuntimeModalities(Array.isArray(detected.runtimeModalities) ? detected.runtimeModalities : undefined)
@@ -1261,7 +1267,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
             </p>
           </div>
         ) : (
-          <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedCacheType} detectedUsePagedCache={detectedUsePagedCache} detectedCacheSubtype={detectedCacheSubtype} detectedFamily={detectedFamily} detectedNativeGlmSsd={detectedNativeGlmSsd} detectedArchitectureHints={detectedArchitectureHints} detectedToolParser={detectedToolParser} detectedReasoningParser={detectedReasoningParser} detectedEnableAutoToolChoice={detectedEnableAutoToolChoice} detectedIsTurboQuant={detectedIsTurboQuant} detectedIsMultimodal={detectedIsMultimodal} detectedForceTextOnly={detectedForceTextOnly} detectedRuntimeModalities={detectedRuntimeModalities} detectedMaxContext={detectedMaxContext} detectedNativeMtp={detectedNativeMtp} modelIdentity={selectedModel} modelPath={selectedModel} />
+          <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedCacheType} detectedUsePagedCache={detectedUsePagedCache} detectedCacheSubtype={detectedCacheSubtype} detectedFamily={detectedFamily} detectedNativeGlmSsd={detectedNativeGlmSsd} detectedArchitectureHints={detectedArchitectureHints} detectedToolParser={detectedToolParser} detectedReasoningParser={detectedReasoningParser} detectedEnableAutoToolChoice={detectedEnableAutoToolChoice} detectedIsTurboQuant={detectedIsTurboQuant} detectedFp8AttentionKv={detectedFp8AttentionKv} detectedFp8WeightScheme={detectedFp8WeightScheme} detectedIsMultimodal={detectedIsMultimodal} detectedForceTextOnly={detectedForceTextOnly} detectedRuntimeModalities={detectedRuntimeModalities} detectedMaxContext={detectedMaxContext} detectedNativeMtp={detectedNativeMtp} modelIdentity={selectedModel} modelPath={selectedModel} />
         )}
 
         {/* Launch */}

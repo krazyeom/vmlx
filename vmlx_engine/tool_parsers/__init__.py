@@ -58,6 +58,7 @@ from .dsml_v41_tool_parser import DSMLV41ToolParser  # DeepSeek V4.1 DSML (leadi
 from .functionary_tool_parser import FunctionaryToolParser
 from .granite_tool_parser import GraniteToolParser
 from .hermes_tool_parser import HermesToolParser
+from .inkling_tool_parser import InklingToolParser
 from .kimi_tool_parser import KimiToolParser
 from .lfm2_tool_parser import Lfm2ToolParser
 from .minicpm5_tool_parser import MiniCPM5ToolParser
@@ -78,6 +79,7 @@ from .zaya_tool_parser import ZayaToolParser
 from .hunyuan_tool_parser import HunyuanToolParser  # Hy3 / hy_v3
 from .xml_function_tool_parser import XMLFunctionToolParser
 from .dots_tool_parser import DotsToolParser  # dots3_note dots XML dialect
+from .ernie_tool_parser import ErnieToolParser  # ERNIE 5.5 <ernie:tool_call> dialect
 
 __all__ = [
     # Base classes
@@ -110,4 +112,5 @@ __all__ = [
     "HunyuanToolParser",
     "XMLFunctionToolParser",
     "DotsToolParser",
+    "ErnieToolParser",
 ]

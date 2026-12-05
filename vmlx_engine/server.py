@@ -137,9 +137,11 @@ from .api.utils import (
     strip_marker_tokens_delta,
     extract_multimodal_content,
     is_mllm_model,  # noqa: F401
+    resolve_to_local_path_uncached,
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, SimpleEngine
 from .errors import (
+    MetalResourceExhausted,
     PromptTooLongError,
     UnsupportedMediaModalityError,
     MediaControlsUnmeetableError,
@@ -901,8 +903,12 @@ def _refresh_loaded_max_prompt_tokens(reason: str) -> int:
 
         _bundle = _model_path or ""
         if _bundle:
+            # Uncached: the CLI's pre-download probes memoize a repo id as
+            # unresolved, and this refresh runs after the download.
             _declared = _declared_context_limit_from_config(
-                _read_bundle_json(_bundle, "config.json")
+                _read_bundle_json(
+                    resolve_to_local_path_uncached(_bundle), "config.json"
+                )
             )
         set_declared_context_tokens(_declared)
         if _declared > 0:
@@ -1765,6 +1771,64 @@ def _template_keeps_prior_reasoning(request_thinking: bool) -> bool:
     logger.info("Chat template %s prior reasoning when thinking=%s",
                 "keeps" if keeps else "drops", bool(request_thinking))
     return keeps
+
+
+_REASONING_SEPARATOR_PROBE: dict = {}
+
+
+def _template_owns_reasoning_separators() -> bool:
+    """Whether the loaded template wraps an earlier turn's reasoning as ``<think>\n`` + reasoning + ``\n</think>``
+    WITHOUT trimming it (Ripple's vendor template). Read-only render probe, cached per template.
+
+    Streamed reasoning keeps the separator newlines the model generated (the non-streamed parser strips them). A client
+    that sends streamed reasoning back then rendered ``<think>\n\n...\n\n</think>``: the prior turn no longer matched
+    the tokens the model generated, so the turn-end session-cache entry could never be reused and every follow-up
+    re-prefilled the previous assistant turn. Templates that trim reasoning themselves (Qwen3.5/3.8, GLM) or render
+    it differently answer False and are left alone."""
+    tok = getattr(_engine, "tokenizer", None) if _engine is not None else None
+    template = getattr(tok, "chat_template", None)
+    if tok is None or not isinstance(template, str) or "reasoning_content" not in template:
+        return False
+    key = (id(tok), hash(template))
+    cached = _REASONING_SEPARATOR_PROBE.get(key)
+    if cached is not None:
+        return cached
+    marker = "vmlxreasoningseparatorprobe"
+
+    def render(rc: str) -> str:
+        probe = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b", "reasoning_content": rc},
+                 {"role": "user", "content": "c"}]
+        out = tok.apply_chat_template(probe, tokenize=False, add_generation_prompt=True)
+        return out if isinstance(out, str) else ""
+
+    owns = False
+    try:
+        owns = (f"<think>\n{marker}\n</think>" in render(marker)
+                and f"<think>\n\n{marker}\n\n</think>" in render(f"\n{marker}\n"))
+    except Exception as exc:  # noqa: BLE001 - read-only probe; a failure changes nothing
+        logger.debug("reasoning-separator template probe failed: %s", exc)
+    _REASONING_SEPARATOR_PROBE[key] = owns
+    if owns:
+        logger.info("Chat template owns the reasoning separators: history reasoning drops one leading/trailing newline")
+    return owns
+
+
+def _normalize_template_reasoning_separators(messages: list) -> list:
+    """Drop exactly one leading and one trailing newline from prior reasoning when the template adds them itself
+    (_template_owns_reasoning_separators), so streamed and non-streamed histories render the generated tokens."""
+    if not messages or not _template_owns_reasoning_separators():
+        return messages
+    out = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            for field in ("reasoning_content", "reasoning"):
+                rc = m.get(field)
+                if isinstance(rc, str) and (rc.startswith("\n") or rc.endswith("\n")):
+                    m = dict(m)
+                    m[field] = rc[1:] if rc.startswith("\n") else rc
+                    m[field] = m[field][:-1] if m[field].endswith("\n") else m[field]
+        out.append(m)
+    return out
 
 
 def _strip_prior_reasoning_for_thinking_off(
@@ -3283,6 +3347,35 @@ def _is_hy3_model(model_key: str) -> bool:
         return False
 
 
+def _is_hy4_model(model_key: str) -> bool:
+    """Return True when the current registry contract resolves to Hy4-flash or Lyber HY4."""
+    try:
+        from .model_config_registry import get_model_config_registry
+
+        cfg = get_model_config_registry().lookup(_registry_model_key(model_key))
+        return getattr(cfg, "family_name", None) in {"hy_v4_flash", "lyber_hy4"}
+    except Exception:
+        return False
+
+
+def _normalize_hy4_reasoning_effort(
+    effort: str | None,
+    *,
+    enable_thinking: bool | None,
+) -> str | None:
+    """Map public thinking / effort controls to Hy4-flash's strict ``['no_think', 'high']`` vocabulary."""
+    if enable_thinking is False:
+        return "no_think"
+    if effort is not None:
+        raw = str(effort).strip().lower()
+        if raw in {"", "none", "off", "false", "0", "instruct", "chat", "no_think"}:
+            return "no_think"
+        return "high"
+    if enable_thinking is True:
+        return "high"
+    return None
+
+
 def _normalize_hy3_reasoning_effort(
     effort: str | None,
     *,
@@ -3336,13 +3429,15 @@ def _apply_hy3_reasoning_policy(
     model_key: str,
     enable_thinking: bool | None,
 ) -> None:
-    """Inject Hy3's request-level ``reasoning_effort`` when needed."""
-    if not _is_hy3_model(model_key):
+    """Inject Hy3 / Hy4-flash request-level ``reasoning_effort`` when needed."""
+    is_hy4 = _is_hy4_model(model_key)
+    if not is_hy4 and not _is_hy3_model(model_key):
         return
     requested = chat_kwargs.get("reasoning_effort") or ct_kwargs.get("reasoning_effort")
-    normalized = _normalize_hy3_reasoning_effort(
-        requested,
-        enable_thinking=enable_thinking,
+    normalized = (
+        _normalize_hy4_reasoning_effort(requested, enable_thinking=enable_thinking)
+        if is_hy4
+        else _normalize_hy3_reasoning_effort(requested, enable_thinking=enable_thinking)
     )
     if normalized is None:
         return
@@ -3376,7 +3471,7 @@ def _apply_stamped_effort_policy(
     )
     if not isinstance(requested, str) or not requested.strip():
         return
-    if _is_hy3_model(model_key):
+    if _is_hy3_model(model_key) or _is_hy4_model(model_key):
         return
     if _model_family_for_defaults(model_key) == "deepseek_v4":
         return
@@ -3536,6 +3631,7 @@ _REASONING_ANSWER_PASS_FAMILIES = frozenset(
         "qwen3",
         "qwen3_5",
         "qwen3_5_moe",
+        "ling3_vl",
         # Parity additions, reasoned from the registry rows rather than from a
         # live bundle — no bundle on this box resolves to either family, so
         # unlike every entry above they are NOT live-proven. Treat them as
@@ -3741,6 +3837,7 @@ def _reasoning_answer_pass_family_label(family_name: str) -> str:
         "qwen3_next": "Qwen3-Next",
         "deepseek_v4": "DeepSeek-V4",
         "step3p7": "Step-3.7",
+        "ling3_vl": "Ling-3.2",
     }.get(family_name, "Qwen3.5")
 
 
@@ -3789,6 +3886,7 @@ _ANSWER_PASS_FRESH_CONTEXT_FAMILIES = frozenset(
         "qwen3",
         "qwen3_5",
         "qwen3_5_moe",
+        "ling3_vl",
         # Nanbeige appends the truncated reasoning turn as a COMPLETED assistant
         # turn — "</think>\n\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n
         # </think>\n\n" — i.e. the same back-to-back assistant shape as
@@ -3856,8 +3954,16 @@ def _hy3_prompt_starts_in_reasoning(
     enable_thinking: bool | None,
     ct_kwargs: dict,
 ) -> bool:
-    """Hy3 opens ``<think>`` only for low/high reasoning effort."""
-    if enable_thinking is False or not _is_hy3_model(model_key):
+    """Hy3 opens ``<think>`` for low/high; Hy4-flash opens ``<think:opensource>`` unless ``no_think``."""
+    if enable_thinking is False:
+        return False
+    if _is_hy4_model(model_key):
+        effort = _normalize_hy4_reasoning_effort(
+            ct_kwargs.get("reasoning_effort"),
+            enable_thinking=enable_thinking,
+        )
+        return effort != "no_think"
+    if not _is_hy3_model(model_key):
         return False
     effort = _normalize_hy3_reasoning_effort(
         ct_kwargs.get("reasoning_effort"),
@@ -4373,6 +4479,20 @@ def _dsv41_vl_media_ok(engine) -> bool:
     return is_dsv41_vl_model(model)
 
 
+def _hy4_vl_media_ok(engine) -> bool:
+    """True iff a loaded Hy4-flash (`hy_v4_flash`) model carries its native BF16 vision tower."""
+    try:
+        from .models.hy_v4_flash.vision import hy4_vl_enabled, is_hy4_vl_model
+    except Exception:
+        return False
+    if not hy4_vl_enabled():
+        return False
+    model = getattr(engine, "_model", None)
+    if model is None:
+        return False
+    return is_hy4_vl_model(model)
+
+
 def _messages_have_multimodal(messages) -> bool:
     for msg in messages or []:
         if hasattr(msg, "model_dump"):
@@ -4475,8 +4595,8 @@ def _responses_modalities_unsupported_after_m3_vl_carveout(
     engine,
     modalities: set[str],
 ) -> set[str]:
-    if modalities and _dsv41_vl_media_ok(engine):
-        # DeepSeek-V4.1 VL: images only, served on the text route (same gate as /v1/chat/completions).
+    if modalities and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine)):
+        # DeepSeek-V4.1 / Hy4-flash VL: images served on the text route (same gate as /v1/chat/completions).
         return {m for m in modalities if str(m).lower() not in ("image", "vision")}
     if not modalities or not _m3_vl_media_ok(engine):
         return set(modalities or set())
@@ -5071,7 +5191,7 @@ def _loaded_runtime_modalities() -> list[str]:
     # DeepSeek-V4.1 runs its in-bundle vision tower on the text route (not an MLLM engine), so the MLLM check
     # below never saw it: /capabilities said ["text"] and the panel refused image attachments although
     # /v1/chat/completions serves them (_dsv41_vl_media_ok gates the same requests). Image-only (no video config).
-    if _dsv41_vl_media_ok(_engine):
+    if _dsv41_vl_media_ok(_engine) or _hy4_vl_media_ok(_engine):
         return ["text", "vision"]
     modalities = _loaded_mllm_modalities()
     if modalities is not None:
@@ -5401,6 +5521,11 @@ def _resolve_enable_thinking(
         if _template_value is False:
             _reject_unsupported_instruct_mode("chat_template_kwargs")
         return _template_value
+    if _family_l in {"lyber_hy4", "hy_v4_flash"}:
+        # The native no_think template already closed the reasoning rail in the prompt.
+        # The parser must treat untagged completions as visible text or tool calls.
+        if (reasoning_effort or ct_kwargs.get("reasoning_effort")) == "no_think":
+            return False
     _effort = str(reasoning_effort or "").strip().lower()
     _supports_thinking = False
     if _mc is not None:
@@ -5899,10 +6024,14 @@ _template_starts_reasoning_cache: dict[tuple[str, bool], bool] = {}
 _TOOL_CALL_MARKERS = [
     "<tool_call",
     "<tool_calls>",
+    "<tool_calls:opensource>",
     "<tool_call>",
+    "<tool_call:opensource>",
     "<tool_sep>",
     "<arg_key>",
+    "<arg_key:opensource>",
     "<arg_value>",
+    "<arg_value:opensource>",
     "<zyphra_tool_call",
     "<|tool_call>",  # Gemma 4 native tool call format
     "<|tool_call|>",
@@ -5916,6 +6045,9 @@ _TOOL_CALL_MARKERS = [
     # MiniMax M2/M2.5 declare their closing tag as native control
     # (MiniMaxToolParser.NATIVE_MARKERS); an orphan close must not stream as prose.
     "</minimax:tool_call>",
+    "<ernie:tool_call>",
+    "<ernie:tool_call",
+    "</ernie:tool_call>",
     "]<]minimax[>[",  # MiniMax-M3 namespace separator before native XML elements
     "<dots_function_call>",  # dots3_note dots XML dialect wrapper
     "<dots_function_call",  # split-delta opener before '>' flushes
@@ -5931,6 +6063,7 @@ _TOOL_CALL_MARKERS = [
     "<atem:invoke",
     "[Calling tool:",
     "<|recipient|>",
+    "<|content_invoke_tool_json|>",
     "<|tool_calls_section_begin|>",
     "<|tool_call_begin|>",
     "<\uff5ctool\u2581calls\u2581begin\uff5c>",  # DeepSeek Unicode variant (U+FF5C, U+2581)
@@ -6140,6 +6273,78 @@ def _visible_prefix_before_unparsed_tool_markup(
     )
     prefix = text[:-partial_len] if partial_len else text
     return prefix if preserve_whitespace or not partial_len else prefix.rstrip()
+
+
+def _tool_turn_visible_prose(
+    cleaned_text: str | None,
+    request_parser,
+    *,
+    parse_source: str,
+) -> str:
+    """Return the visible prose a tool parser left beside its parsed calls.
+
+    ``parse_source`` names the rail the parser was fed:
+
+    * ``"content"``: the reasoning parser's content-only accumulator. It is
+      already visible text. Splitting it again by the parser's prompt seed is
+      wrong: a parser seeded with an implicit ``<think>`` (DSV4/V4.1 thinking
+      on) classifies marker-less content as unclosed reasoning, which silently
+      dropped the prose that shared a delta with the first DSML marker. Only
+      explicit reasoning markup inside the text is still separated.
+    * ``"reasoning"``: the private reasoning rail. Its prose is reasoning, not
+      assistant text.
+    * ``"raw"``: the undivided stream (an early-stopped raw candidate, or no
+      reasoning parser). Separate any reasoning before treating it as visible.
+    """
+    text = cleaned_text or ""
+    if not text or parse_source == "reasoning":
+        return ""
+    if parse_source == "content" and request_parser is not None:
+        markers = getattr(request_parser, "reasoning_marker_pairs", None) or (
+            (
+                getattr(request_parser, "start_token", None) or "<think>",
+                getattr(request_parser, "end_token", None) or "</think>",
+            ),
+        )
+        if not any(
+            marker and marker in text for pair in markers for marker in pair
+        ):
+            return text
+    if request_parser is not None and parse_source in ("raw", "content"):
+        reasoning_text, content_text = request_parser.extract_reasoning(text)
+        if content_text:
+            return content_text
+        if reasoning_text:
+            return ""
+    return text
+
+
+def _unstreamed_visible_suffix(candidate: str | None, streamed: str) -> str:
+    """Return the part of the final visible ``candidate`` not yet streamed.
+
+    SSE deltas cannot be retracted, so only a suffix consistent with what was
+    already sent may follow. ``candidate`` is stripped by the parsers while
+    ``streamed`` keeps its exact bytes; comparing against a stripped copy of
+    ``streamed`` re-sent its trailing whitespace (``"time, "`` followed by
+    ``" waiting"`` rendered ``"time,  waiting"``).
+    """
+    candidate = (candidate or "").strip()
+    if not candidate:
+        return ""
+    sent = streamed.lstrip()
+    if not sent.strip():
+        return candidate
+    if candidate.startswith(sent):
+        remainder = candidate[len(sent):]
+    else:
+        core = sent.rstrip()
+        if not candidate.startswith(core):
+            return ""
+        remainder = candidate[len(core):]
+        if sent != core:
+            # The stream already delivered a separator after ``core``.
+            remainder = remainder.lstrip()
+    return remainder if remainder.strip() else ""
 
 
 def _parser_routes_tools_via_reasoning_channel(request_parser, harmony_active: bool) -> bool:
@@ -6410,12 +6615,24 @@ def _content_forms_raw_json_tool_call(text: str) -> bool:
 
 
 def _rendered_prompt_starts_in_reasoning(rendered: str, marker: str = "__test__") -> bool:
-    """Return whether a rendered assistant prefix leaves ``<think>`` open."""
+    """Return whether a rendered assistant prefix leaves a think tag open."""
     after_user = str(rendered).rsplit(marker, 1)[-1]
-    # A closed sentinel (`<think></think>`) means "thinking produced
-    # nothing; visible answer starts now", not "parser starts in reasoning".
-    cleaned = re.sub(r"<think>\s*</think>", "", after_user)
-    return "<think>" in cleaned and "</think>" not in cleaned.split("<think>", 1)[1]
+    # A closed sentinel (`<think></think>` or `<ernie:think></ernie:think>`)
+    # means "thinking produced nothing; visible answer starts now", not
+    # "parser starts in reasoning".
+    for start_tag, end_tag in (
+        ("<think>", "</think>"),
+        ("<ernie:think>", "</ernie:think>"),
+        ("<think:opensource>", "</think:opensource>"),
+    ):
+        cleaned = re.sub(
+            re.escape(start_tag) + r"\s*" + re.escape(end_tag),
+            "",
+            after_user,
+        )
+        if start_tag in cleaned and end_tag not in cleaned.split(start_tag, 1)[1]:
+            return True
+    return False
 
 
 def _chat_template_renderers(tokenizer) -> list:
@@ -6493,12 +6710,24 @@ def _template_always_thinks(tokenizer, model_name: str) -> bool:
         # that inject an open <think> without immediate </think> (those truly
         # ignore the flag and the model will reason regardless).
         after_user = rendered.rsplit("__test__", 1)[-1]
-        has_think = "<think>" in after_user
-        # Strip empty closed think blocks such as <think></think> and
-        # <think>\n</think>\n\n. Those are proper "no thinking" sentinels,
+        has_think = (
+            "<think>" in after_user
+            or "<ernie:think>" in after_user
+            or "<think:opensource>" in after_user
+        )
+        # Strip empty closed think blocks such as <think></think>, <ernie:think></ernie:think>,
+        # and <think:opensource></think:opensource>. Those are proper "no thinking" sentinels,
         # not evidence that the template ignores enable_thinking=False.
-        cleaned = re.sub(r"<think>\s*</think>", "", after_user)
-        result = "<think>" in cleaned  # still has an unclosed <think>?
+        cleaned = re.sub(
+            r"<(?:ernie:)?think(?::opensource)?>\s*</(?:ernie:)?think(?::opensource)?>",
+            "",
+            after_user,
+        )
+        result = (
+            "<think>" in cleaned
+            or "<ernie:think>" in cleaned
+            or "<think:opensource>" in cleaned
+        )
         if result:
             logger.info(
                 f"Template for {model_name} always injects <think> "
@@ -6611,13 +6840,15 @@ def _engine_prompt_starts_in_reasoning(
     if not renderers:
         return False
     renderer = renderers[0]
-    _seed_kwargs = {"enable_thinking": bool(enable_thinking)}
+    _seed_kwargs: dict[str, Any] = {"enable_thinking": bool(enable_thinking)}
     if str(family_name or "").lower() == "openpangu_v2":
         # openPangu's template keys on `thinking` and silently ignores
         # enable_thinking (jinja swallows unknown kwargs — no TypeError).
         # Render the seed probe with the SAME native kwarg the real prompt
         # gets, or thinking-off requests are misclassified as reasoning.
         _seed_kwargs["thinking"] = bool(enable_thinking)
+    elif str(family_name or "").lower() in {"hy_v4_flash", "lyber_hy4"}:
+        _seed_kwargs["reasoning_effort"] = "high" if enable_thinking else "no_think"
     try:
         rendered = renderer.apply_chat_template(
             test_msgs,
@@ -6715,9 +6946,9 @@ def _template_completes_thinking(tokenizer, model_name: str) -> bool:
                 add_generation_prompt=True,
                 tokenize=False,
             )
-        # Check if generation prompt ends with </think> (+ optional whitespace)
+        # Check if generation prompt ends with </think>, </ernie:think>, or </think:opensource> (+ optional whitespace)
         # This means thinking is completed in the prompt, model outputs plain text
-        if re.search(r"</think>\s*$", rendered):
+        if re.search(r"</(?:ernie:)?think(?::opensource)?>\s*$", rendered):
             result = True
             logger.info(
                 f"Template for {model_name} completes thinking in prompt "
@@ -6909,6 +7140,15 @@ async def _prefill_admission_declined_handler(request, exc):
     mechanism the framework applies to every route, present and future.
     """
     return _prefill_admission_declined_response(exc)
+
+
+@app.exception_handler(MetalResourceExhausted)
+async def _metal_resource_exhausted_handler(request, exc):
+    from starlette.responses import JSONResponse
+
+    return JSONResponse(status_code=503, content={
+        "error": {"type": "server_error", "code": exc.code, "message": str(exc)}
+    })
 
 
 @app.exception_handler(PromptTooLongError)
@@ -7263,6 +7503,11 @@ def _apply_jit_compilation():
                     "JIT: Skipping mx.compile — TurboQuantKVCache is active. "
                     "mx.compile() cannot trace custom cache objects (issue #66). "
                     "Use --kv-cache-quantization none if you need JIT for this model."
+                )
+                return
+            if getattr(_eng_model, "_vmlx_fp8_kv_active", False) or getattr(_lm_for_tq, "_vmlx_fp8_kv_active", False):
+                logger.info(
+                    "JIT: Skipping mx.compile — native Fp8KVCache is active."
                 )
                 return
     except Exception as _tq_check_err:
@@ -7927,6 +8172,8 @@ def get_engine() -> BaseEngine:
     """Get the loaded engine, raising error if not loaded."""
     if _engine is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
+    if isinstance(_engine, SimpleEngine) and isinstance(_engine.metal_resource_error, str):
+        raise MetalResourceExhausted(_engine.metal_resource_error)
     return _engine
 
 
@@ -10697,6 +10944,13 @@ def _weight_matmul_dispatch_status(codec: str) -> dict:
             "metal_na_eligible": False,
             "reason": "turboquant_codebook_uses_custom_tq_kernels",
         }
+    if codec == "floating_point_quantized_matmul":
+        return {
+            "primary": "mlx_floating_point_quantized_matmul",
+            "uses_mlx_quantized_matmul": True,
+            "metal_na_eligible": False,
+            "reason": "native_and_custom_metal_paths",
+        }
     if codec == "affine_quantized_matmul":
         return {
             "primary": "mlx_affine_quantized_matmul",
@@ -11369,6 +11623,9 @@ def _model_quantization_status(bundle_path: str | None) -> dict:
     if (
         has_jang_config
         and model_types.intersection(hybrid_conv_families)
+        and "bailing_moe_v3_vl" not in model_types
+        and str(jang_cfg.get("format") or "").lower()
+        not in {"jangtq2", "janght", "janght2", "jangt", "jangh", "jangh2"}
         and q_jang.get("passthrough_tensor_count") is None
     ):
         compat_warnings.append(
@@ -11794,8 +12051,30 @@ def _family_acceleration_contract(bundle_path: str | None) -> dict[str, Any]:
     return contract
 
 
-def _model_acceleration_status(bundle_path: str | None = None) -> dict:
-    quantization = _model_quantization_status(bundle_path or _model_path)
+def _loaded_inkling_weight_quantization(engine) -> dict:
+    if engine is None or getattr(engine, "_loaded", False) is not True:
+        return {}
+    model = getattr(engine, "_model", None)
+    modes = getattr(model, "_inkling_loaded_expert_modes", ())
+    if not modes:
+        return {}
+    codec = "floating_point_quantized_matmul"
+    return {
+        "codec": codec,
+        "backend": "mlx",
+        "weight_format": "/".join(modes),
+        "module_quantization_modes": list(modes),
+        "mixed_precision": len(modes) > 1,
+        "quantization_metadata_source": "loaded_expert_projections",
+        "weight_matmul_dispatch": _weight_matmul_dispatch_status(codec),
+    }
+
+
+def _model_acceleration_status(
+    bundle_path: str | None = None, *, quantization: dict | None = None
+) -> dict:
+    if quantization is None:
+        quantization = _model_quantization_status(bundle_path or _model_path)
     codec = quantization.get("codec")
     na_status = _mlx_metal_na_status()
     host = _host_supports_metal_na()
@@ -11825,6 +12104,11 @@ def _model_acceleration_status(bundle_path: str | None = None) -> dict:
         metal_na_capable = bool(
             mpp_nax.get("requested") and host.get("supported") and mpp_nax.get("available")
         )
+    elif codec == "floating_point_quantized_matmul":
+        kernel_type = codec
+        active = False
+        reason = "native_and_custom_metal_paths"
+        metal_na_capable = False
     elif codec == "affine_quantized_matmul":
         kernel_type = "affine_quantized_matmul"
         active = bool(na_status.get("available") and host.get("supported"))
@@ -12819,6 +13103,33 @@ def _native_cache_status(
         status.update(layout)
         return _with_runtime_layout(status)
 
+    if family_name == "ricursive" and scheduler is None:
+        lane = getattr(_engine, "_llm_dflash2_lane", None)
+        if callable(lane) and lane({}):
+            # The text lane owns RAM/SSD sessions outside the scheduler. Read
+            # configuration only; health must not restore tensors or scan SSD.
+            from . import dflash2_runtime
+            from .dflash2_session_disk import SCHEMA
+
+            ram_enabled = dflash2_runtime._SESSION_STORE.max_entries > 0
+            ssd_enabled = dflash2_runtime._SESSION_SSD is not None
+            return {
+                "family": family_name,
+                "schema": SCHEMA,
+                "schema_implemented": True,
+                "cache_type": "dflash2_native_session",
+                "cache_backend": "dflash2-text",
+                "components": ["attention_kv", "rotating_attention_kv", "drafter_state"],
+                "prefix": ram_enabled or ssd_enabled,
+                "paged": False,
+                "block_disk_l2": False,
+                "native_checkpoint_ssd": ssd_enabled,
+                "cache_store_policy": {
+                    "every_request_recomputes_full_prefix": not (ram_enabled or ssd_enabled),
+                    "recompute_when_no_compatible_checkpoint": True,
+                },
+            }
+
     if (
         family_name in {"glm5_next", "glm5_next_text"}
         or scheduler_family in {"glm5_next", "glm5_next_text"}
@@ -13020,6 +13331,104 @@ def _native_cache_status(
                 "block_disk_l2": False,
             }
         )
+
+    if (
+        family_name == "ernie5_5"
+        or scheduler_family in {"ernie5_5", "ernie5_5_moe"}
+        or cache_subtype == "ernie_hca_mla"
+    ):
+        prefix_configured = bool(
+            getattr(
+                scheduler,
+                "_prefix_cache_requested",
+                getattr(getattr(scheduler, "config", None), "enable_prefix_cache", False),
+            )
+        )
+        return _with_runtime_layout({
+            "family": "ernie5_5",
+            "schema": "ernie_hca_mla_v1",
+            "cache_type": "native_exact_hca_mla",
+            "cache_subtype": "ernie_hca_mla",
+            "components": [
+                "hca_local_rotating_kv",
+                "hca_pooled_kv",
+                "mla_latent_kv",
+                "dsa_indexer_k",
+            ],
+            "generic_turboquant_kv": {
+                "enabled": False,
+                "reason": "native_hca_mla_compressed_state",
+            },
+            "cache_store_policy": {
+                "prompt_boundary_snapshot": "exact_typed_n_minus_1",
+                "state_roundtrip": "hca_local_pooled_mla_latent_and_dsa_indexer",
+                "generic_paged_blocks": "unsupported",
+                "prompt_disk_l2": "exact_typed_full_precision",
+                "reuse": "exact_or_forward_prefix_from_typed_boundary",
+            },
+            "prefix_configured": prefix_configured,
+            "prefix": bool(
+                getattr(scheduler, "memory_aware_cache", None) is not None
+            ),
+            "paged": False,
+            "prompt_disk_l2_configured": bool(
+                getattr(scheduler, "_prompt_disk_cache_requested", disk_cache is not None)
+            ),
+            "block_disk_l2_configured": bool(
+                getattr(scheduler, "_block_disk_cache_requested", block_disk_store is not None)
+            ),
+            "prompt_disk_l2": bool(disk_cache is not None),
+            "block_disk_l2": False,
+        })
+
+    if (
+        family_name == "hy_v4_flash"
+        or scheduler_family in {"hy_v4_flash", "hy4"}
+        or cache_subtype == "hy4_swa_dsa_engram"
+    ):
+        prefix_configured = bool(
+            getattr(
+                scheduler,
+                "_prefix_cache_requested",
+                getattr(getattr(scheduler, "config", None), "enable_prefix_cache", False),
+            )
+        )
+        return _with_runtime_layout({
+            "family": "hy_v4_flash",
+            "schema": "hy4_swa_dsa_engram_v1",
+            "cache_type": "native_exact_swa_dsa_engram",
+            "cache_subtype": "hy4_swa_dsa_engram",
+            "components": [
+                "swa_rotating_mla_kv",
+                "dsa_growing_mla_kv",
+                "indexpool_4tok_compressed_keys",
+                "engram_ngram_tail",
+            ],
+            "generic_turboquant_kv": {
+                "enabled": False,
+                "reason": "native_swa_dsa_engram_compressed_state",
+            },
+            "cache_store_policy": {
+                "prompt_boundary_snapshot": "exact_typed_n_minus_1",
+                "state_roundtrip": "swa_dsa_indexpool_and_engram_tail",
+                "generic_paged_blocks": "unsupported",
+                "prompt_disk_l2": "exact_typed_full_precision",
+                "reuse": "exact_or_forward_prefix_from_typed_boundary",
+            },
+            "prefix_configured": prefix_configured,
+            "prefix": bool(
+                getattr(scheduler, "memory_aware_cache", None) is not None
+            ),
+            "paged": False,
+            "prompt_disk_l2_configured": bool(
+                getattr(scheduler, "_prompt_disk_cache_requested", disk_cache is not None)
+            ),
+            "block_disk_l2_configured": bool(
+                getattr(scheduler, "_block_disk_cache_requested", block_disk_store is not None)
+            ),
+            "prompt_disk_l2": bool(disk_cache is not None),
+            "block_disk_l2": False,
+        })
 
     if (
         family_name == "openpangu_v2"
@@ -13539,6 +13948,13 @@ def _kv_cache_quantization_status(
                 "live_encode_enabled": bool(tq.get("live_encode_enabled")),
             }
         return {"enabled": False}
+    if getattr(scheduler, "_kv_cache_mode", None) == "fp8":
+        return {
+            "enabled": True,
+            "mode": "fp8",
+            "bits": 8,
+            "group_size": 0,
+        }
     return {
         "enabled": True,
         "mode": "live",
@@ -14348,9 +14764,97 @@ def _loaded_dspark_health_status(engine) -> dict | None:
     }
 
 
+def _text_lane_dspark_health_status(engine) -> dict | None:
+    """Report the MiniMax-M3 / M3.1 text-lane drafter (dspark/runtime.attach_text_lane puts the runtime on the loaded
+    model as ``_vmlx_dspark_runtime``; ``_loaded_dspark_health_status`` reads only the MiniCPM lane's ``_dspark``).
+    Health only: the text lane decodes on the engine's own prefix cache, so there is no DSpark session cache to
+    report or clear."""
+    if engine is None or getattr(engine, "_loaded", False) is not True:
+        return None
+    wrapper = getattr(engine, "_model", None)
+    drafter = getattr(wrapper, "_hy4_drafter", None)
+    if drafter is not None and getattr(getattr(wrapper, "model", None), "model_type", "") == "lyber_hy4_text":
+        from .models.lyber_hy4.dfly2 import verify_mode
+
+        return {
+            "enabled": True, "method": "dfly2", "lane": "lyber_hy4-text",
+            "draft_model_loaded": True, "adaptive_width": True, "request_dependent": True,
+            "verification": verify_mode(),
+        }
+    runtime = getattr(getattr(engine, "_model", None), "_vmlx_dspark_runtime", None)
+    if not isinstance(runtime, dict) or runtime.get("drafter") is None or runtime.get("target") is None:
+        return None
+    growable = bool(runtime.get("grow_draft_ladder") and runtime.get("fixed_width") is None)
+    method = str(runtime.get("kind") or "dspark")
+    rt_model_type = str(runtime.get("model_type") or "")
+    lane = "hy_v4_flash-text" if rt_model_type == "hy_v4_flash" else "text"
+    return {
+        "enabled": True,
+        "method": method,
+        "lane": lane,
+        "draft_model_loaded": True,
+        "num_draft_tokens": None if growable else runtime.get("max_draft"),
+        **({"initial_draft_tokens": runtime.get("max_draft"), "adaptive_ceiling": None,
+            "draft_ladder_grows": True} if growable else {}),
+        "adaptive_width": runtime.get("fixed_width") is None,
+        "request_dependent": True,
+    }
+
+
+def _native_dsv41_dspark_health_status(engine) -> dict | None:
+    """Read the attached native drafter and instantiated governor, without changing either."""
+    if engine is None or getattr(engine, "_loaded", False) is not True:
+        return None
+    model = getattr(engine, "_model", None)
+    if (getattr(model, "model_type", None) != "deepseek_v41"
+            or getattr(model, "_rt", None) is None
+            or getattr(model, "_dspark", None) is None):
+        return None
+    core = getattr(getattr(engine, "_engine", None), "engine", None)
+    scheduler = getattr(core, "scheduler", None)
+    generator = getattr(scheduler, "batch_generator", None)
+    runner = (getattr(generator, "_runner", None)
+              if type(generator).__name__ == "DSV41DSparkGenerator" else None)
+    return {
+        "enabled": True, "method": "dspark", "lane": "deepseek-v4.1",
+        "draft_model_loaded": True,
+        "adaptive_governor": getattr(runner, "adaptive", None),
+        "request_dependent": True,
+    }
+
+
+def _native_inkling_dspark_health_status(engine) -> dict | None:
+    if engine is None or getattr(engine, "_loaded", False) is not True:
+        return None
+    model = getattr(engine, "_model", None)
+    if getattr(model, "model_type", None) not in {"inkling2", "inkling2_loop"}:
+        return None
+    head = getattr(model, "_inkling_native_dspark", None)
+    if head is None:
+        return None
+    return {
+        "enabled": True,
+        "method": "dspark",
+        "lane": "inkling2",
+        "draft_model_loaded": True,
+        "draft_source": getattr(model, "_inkling_native_dspark_source", None),
+        "initial_draft_tokens": max(1, head.config.block_size - 1),
+        "adaptive_width": True,
+        "request_dependent": True,
+    }
+
+
 @app.get("/health")
 async def health():
     """Health check endpoint."""
+    if isinstance(_engine, SimpleEngine) and isinstance(_engine.metal_resource_error, str):
+        from starlette.responses import JSONResponse
+
+        return JSONResponse(status_code=503, content={
+            "status": "unhealthy",
+            "model_loaded": bool(_engine._loaded),
+            "error": {"code": MetalResourceExhausted.code, "message": _engine.metal_resource_error},
+        })
     if _standby_state == "deep" and _engine is None:
         await _post_async_engine_teardown_mlx_cleanup("health_standby_deep")
 
@@ -14557,6 +15061,17 @@ async def health():
     dspark_info = _loaded_dspark_health_status(_engine)
     if dspark_info is not None:
         spec_info = {"speculative_decoding": dspark_info}
+    else:
+        _text_dspark_info = _text_lane_dspark_health_status(_engine)
+        if _text_dspark_info is not None:
+            spec_info = {"speculative_decoding": _text_dspark_info}
+        else:
+            _native_dspark_info = (
+                _native_dsv41_dspark_health_status(_engine)
+                or _native_inkling_dspark_health_status(_engine)
+            )
+            if _native_dspark_info is not None:
+                spec_info = {"speculative_decoding": _native_dspark_info}
 
     if _model_type == "image":
         result = {
@@ -14711,8 +15226,12 @@ async def health():
     # defaults/codec heuristics cannot infer diffusion precision or KV reuse.
     if _model_type != "image" and (_model_path or _model_name):
         bundle_key = _model_path or _model_name
-        result["quantization"] = _model_quantization_status(bundle_key)
-        result["acceleration"] = _model_acceleration_status(bundle_key)
+        quantization = _model_quantization_status(bundle_key)
+        quantization.update(_loaded_inkling_weight_quantization(_engine))
+        result["quantization"] = quantization
+        result["acceleration"] = _model_acceleration_status(
+            bundle_key, quantization=quantization
+        )
         result["mtp"] = _model_mtp_status_with_loaded_runtime(bundle_key)
         generation_status = _model_effective_defaults_status(bundle_key)
         result["sampling_defaults"] = generation_status["sampling_defaults"]
@@ -15557,6 +16076,15 @@ async def cache_stats():
         )
         if native_cache.get("native_checkpoint_ssd") is True:
             result["native_cache"] = native_cache
+        _raw_m = getattr(getattr(_engine, "_model", None), "model", None) or getattr(_engine, "model", None)
+        if getattr(_raw_m, "_vmlx_fp8_kv_active", False):
+            result["kv_cache_quantization"] = {"enabled": True, "mode": "fp8", "bits": 8, "group_size": 0}
+
+    if _engine is not None:
+        _raw_m2 = getattr(getattr(_engine, "_model", None), "model", None) or getattr(_engine, "model", None)
+        _fp8_prof = getattr(_raw_m2, "_vmlx_fp8_profile", None)
+        if _fp8_prof is not None and hasattr(_fp8_prof, "to_dict"):
+            result["fp8_profile"] = _fp8_prof.to_dict()
 
     # Disk cache (L2) stats — prompt-level
     if scheduler and getattr(scheduler, "disk_cache", None) is not None:
@@ -17173,6 +17701,9 @@ async def clear_cache(
     clear_resident_prefix = cache_type in ("ram", "prefix", "all")
     clear_prefix_l2 = cache_type in ("prefix", "all")
 
+    clear_lyber = getattr(_engine, "clear_lyber_prefix_cache", None)
+    if clear_resident_prefix and callable(clear_lyber) and await clear_lyber(clear_prefix_l2):
+        cleared.append("lyber_hy4_sessions")
     if (clear_resident_prefix or clear_prefix_l2) and _loaded_dspark_health_status(_engine) is not None:
         try:
             await _clear_dspark_cache(include_ssd=clear_prefix_l2)
@@ -17286,6 +17817,25 @@ async def clear_cache(
                 cleared.append("ssm_companion")
             if ssm_l2_cleared:
                 cleared.append("ssm_companion_disk")
+            clear_inkling_draft = getattr(scheduler, "clear_inkling_draft_context", None)
+            draft_bundle = getattr(getattr(scheduler, "model", None), "_inkling_native_dspark_bundle", None)
+            if clear_prefix_l2 and draft_bundle is not None and callable(clear_inkling_draft):
+                lifecycle = _request_lifecycle_health_snapshot(
+                    _engine.get_stats(), scheduler.get_stats()
+                )
+                if (
+                    lifecycle.get("available") is not True
+                    or lifecycle.get("active_request_count") != 0
+                    or lifecycle.get("terminal_cleanup_pending") is not False
+                ):
+                    skipped.append("inkling_draft_context_disk:requests_in_use")
+                else:
+                    try:
+                        if clear_inkling_draft():
+                            cleared.append("inkling_draft_context_disk")
+                    except OSError:
+                        logger.exception("Inkling draft context clear did not finish")
+                        skipped.append("inkling_draft_context_disk:clear_failed")
             try:
                 import gc as _gc
 
@@ -17668,6 +18218,11 @@ async def model_capabilities(model_id: str) -> dict:
             default_reasoning_effort = stamped_default
         elif configured_reasoning_efforts is not None:
             reasoning_efforts = list(configured_reasoning_efforts)
+            cfg_default_effort = (
+                getattr(cfg, "architecture_hints", None) or {}
+            ).get("default_reasoning_effort")
+            if cfg_default_effort in reasoning_efforts:
+                default_reasoning_effort = cfg_default_effort
         elif family == "hy_v3":
             reasoning_efforts = ["low", "high"]
         elif reasoning_parser in ("openai_gptoss", "mistral"):
@@ -18036,6 +18591,7 @@ async def create_anthropic_message(
         and not engine.is_mllm
         and not _m3_vl_media_ok(engine)
         and not _dsv41_vl_media_ok(engine)
+        and not _hy4_vl_media_ok(engine)
     ):
         _reject_unsupported_multimodal("/v1/messages")
 
@@ -18229,6 +18785,8 @@ async def create_anthropic_message(
     )
     if _explicit_thinking_off and messages_dump:
         messages_dump = _strip_prior_reasoning_for_thinking_off(messages_dump)
+    else:
+        messages_dump = _normalize_template_reasoning_separators(messages_dump)
 
     # Anthropic builds its own message dump; without this drop a replayed
     # thinking-only assistant turn 500s on strict templates while the same
@@ -18664,6 +19222,8 @@ async def create_rerank(request: Request):
         # Capture local ref inside lock to prevent concurrent unload during rerank
         local_reranker = _reranker
 
+    from .reranker import UnsupportedRerankerError
+
     try:
         results = local_reranker.rerank(
             query=query,
@@ -18671,6 +19231,9 @@ async def create_rerank(request: Request):
             top_n=top_n,
             return_documents=return_documents,
         )
+    except UnsupportedRerankerError as e:
+        # Caller-fixable: name the unsupported architecture (issue #398).
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Rerank failed: {e}")
         # Distinguish bad-model errors (→ 400) from genuine runtime
@@ -19004,6 +19567,7 @@ async def ollama_chat(fastapi_request: Request):
         and not engine.is_mllm
         and not _m3_vl_media_ok(engine)
         and not _dsv41_vl_media_ok(engine)
+        and not _hy4_vl_media_ok(engine)
     ):
         _reject_unsupported_multimodal("/api/chat")
     chat_kwargs = {
@@ -19203,7 +19767,10 @@ async def ollama_chat(fastapi_request: Request):
         chat_kwargs["_vmlx_tools_present"] = True
 
     # Extract messages (same logic as create_chat_completion)
-    if engine.is_mllm:
+    if engine.is_mllm or (
+        (_m3_vl_media_ok(engine) or _dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine))
+        and _messages_have_multimodal(chat_req.messages)
+    ):
         messages = []
         for msg in chat_req.messages:
             if hasattr(msg, "model_dump"):
@@ -19226,6 +19793,8 @@ async def ollama_chat(fastapi_request: Request):
     )
     if _explicit_thinking_off and messages:
         messages = _strip_prior_reasoning_for_thinking_off(messages)
+    else:
+        messages = _normalize_template_reasoning_separators(messages)
 
     # Streaming Ollama builds its own message list; content:null becomes ""
     # downstream and 500s on strict templates while stream:false (which
@@ -20892,9 +21461,8 @@ async def create_completion(request: CompletionRequest):
     _completion_max_prompt_tokens = _effective_max_prompt_tokens(request)
 
     if request.stream:
-        return StreamingResponse(
-            stream_completions_multi(engine, prompts, request),
-            media_type="text/event-stream",
+        return await _generation_stream_response(
+            engine, stream_completions_multi(engine, prompts, request),
         )
 
     # Non-streaming response with timing and timeout
@@ -21006,6 +21574,8 @@ async def create_completion(request: CompletionRequest):
             raise HTTPException(
                 status_code=504, detail=f"Request timed out after {timeout:.1f} seconds"
             )
+        except MetalResourceExhausted:
+            raise
         except PromptTooLongError as e:
             return _prompt_too_long_response_from_error(e)
         except PrefillAdmissionError as e:
@@ -21339,14 +21909,17 @@ async def create_chat_completion(
 
     engine = get_engine()
     _chat_requested_modalities = _messages_requested_modalities(request.messages)
-    if _chat_requested_modalities and _m3_vl_media_ok(engine):
+    _m3_preserve_media_turns = bool(
+        _chat_requested_modalities and _m3_vl_media_ok(engine)
+    )
+    if _m3_preserve_media_turns:
         # M3 VL media is served by the text-routed M3 path.
         _chat_requested_modalities = {
             m for m in _chat_requested_modalities
             if str(m).lower() not in ("image", "vision", "video")
         }
-    elif _chat_requested_modalities and _dsv41_vl_media_ok(engine):
-        # DeepSeek-V4.1-Flash VL (image-only) is served by the text-routed path.
+    elif _chat_requested_modalities and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine)):
+        # DeepSeek-V4.1-Flash / Hy4-flash VL (images) served by the text-routed path.
         _chat_requested_modalities = {
             m for m in _chat_requested_modalities
             if str(m).lower() not in ("image", "vision")
@@ -21359,7 +21932,9 @@ async def create_chat_completion(
 
     # For MLLM models, keep original messages with embedded images
     # (MLLM.chat() extracts images from message content internally)
-    if engine.is_mllm:
+    if engine.is_mllm or _m3_preserve_media_turns:
+        # Native M3 preprocessing also needs the original media placement.
+        # Flattening would move historical images into the latest video turn.
         # Convert Pydantic messages to dicts, excluding None fields.
         # CRITICAL: model_dump() without exclude_none includes ALL optional fields
         # (e.g. image_url=None on text items). The Jinja2 chat template checks
@@ -21419,6 +21994,7 @@ async def create_chat_completion(
         and not engine.is_mllm
         and not _m3_vl_media_ok(engine)
         and not _dsv41_vl_media_ok(engine)
+        and not _hy4_vl_media_ok(engine)
     ):
         _reject_unsupported_multimodal("/v1/chat/completions")
 
@@ -21453,6 +22029,8 @@ async def create_chat_completion(
     )
     if _explicit_thinking_off and messages:
         messages = _strip_prior_reasoning_for_thinking_off(messages)
+    else:
+        messages = _normalize_template_reasoning_separators(messages)
 
     # Prepare kwargs. Preserve explicit zero for validation/error paths:
     # request.max_tokens if request.max_tokens is not None else None
@@ -21668,7 +22246,7 @@ async def create_chat_completion(
             images
             and not engine.is_mllm
             and hasattr(engine, "_dsv41_vl_preprocess")  # the engine that pops this kwarg
-            and _dsv41_vl_media_ok(engine)
+            and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine))
         ):
             # DeepSeek-V4.1 VL renders images in their ORIGINAL turns; the text route above
             # stripped them out of `messages`, so hand the engine the client's placement.
@@ -21786,7 +22364,8 @@ async def create_chat_completion(
             chat_kwargs["stop"] = _stop
 
     if request.stream:
-        return StreamingResponse(
+        return await _generation_stream_response(
+            engine,
             _terminal_finish_guard(
                 stream_chat_completion(
                     engine,
@@ -21798,7 +22377,6 @@ async def create_chat_completion(
                 ),
                 required_tool_call=_is_pending_required_tool_choice(request),
             ),
-            media_type="text/event-stream",
         )
 
     # Non-streaming response with timing and timeout (response_id was minted
@@ -21889,6 +22467,8 @@ async def create_chat_completion(
         raise HTTPException(
             status_code=504, detail=f"Request timed out after {timeout:.1f} seconds"
         )
+    except MetalResourceExhausted:
+        raise
     except PromptTooLongError as e:
         return _prompt_too_long_response_from_error(e)
     except PrefillAdmissionError as e:
@@ -22083,7 +22663,7 @@ async def create_chat_completion(
     _eos_content = _native_eos_visible_answer(
         request_parser, request, output,
         getattr(output, "raw_text", None) or output.text,
-        content_for_parsing, None, engine.tokenizer,
+        content_for_parsing, None, getattr(engine, "tokenizer", None),
     )
     if _eos_content is not None:
         reasoning_text, content_for_parsing, _private_tool_candidate = None, _eos_content, None
@@ -22973,6 +23553,14 @@ def _native_eos_visible_answer(parser, request, output, raw_text, visible_conten
         not isinstance(parser, BaseThinkingReasoningParser)
         or getattr(parser, "reasoning_closed_by_eos", False)
         or _TOOL_CALL_REJECTED.get()
+        # Chat reaches terminal classification before final tool validation.
+        # Do not reclassify private prose preceding a native call as an answer
+        # when that call is later rejected. Pure tool envelopes still reach
+        # the existing native-EOS tool extraction path without a prose rail.
+        or (
+            _has_tool_marker_or_partial_suffix(raw_text or "")
+            and bool(_visible_prefix_before_unparsed_tool_markup(raw_text or "").strip())
+        )
         or getattr(request, "enable_thinking", None) is False
     ):
         return None
@@ -24836,7 +25424,7 @@ async def create_response(
     _dsv41_resp_vl = bool(
         _responses_has_media
         and not engine.is_mllm
-        and _dsv41_vl_media_ok(engine)
+        and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine))
         and _normalize_modality_set(_responses_input_requested_modalities(request.input)) <= {"image", "vision"}
     )
     if (
@@ -25005,6 +25593,8 @@ async def create_response(
     )
     if _explicit_thinking_off and messages:
         messages = _strip_prior_reasoning_for_thinking_off(messages)
+    else:
+        messages = _normalize_template_reasoning_separators(messages)
 
     # Build kwargs
     chat_kwargs = {
@@ -25482,7 +26072,8 @@ async def create_response(
         raise HTTPException(status_code=500, detail=f"Omni multimodal dispatch failed: {_omni_resp_err}") from _omni_resp_err
 
     if request.stream:
-        return StreamingResponse(
+        return await _generation_stream_response(
+            engine,
             stream_responses_api(
                 engine,
                 messages,
@@ -25492,7 +26083,6 @@ async def create_response(
                 response_id=response_id,
                 **chat_kwargs,
             ),
-            media_type="text/event-stream",
         )
 
     # Non-streaming response (response_id was minted before the effort policy)
@@ -25579,6 +26169,8 @@ async def create_response(
         raise HTTPException(
             status_code=504, detail=f"Request timed out after {timeout:.1f} seconds"
         )
+    except MetalResourceExhausted:
+        raise
     except PromptTooLongError as e:
         return _prompt_too_long_response_from_error(e)
     except PrefillAdmissionError as e:
@@ -25781,7 +26373,7 @@ async def create_response(
     _eos_content = _native_eos_visible_answer(
         request_parser, request, output,
         getattr(output, "raw_text", None) or output.text,
-        content_for_parsing, None, engine.tokenizer,
+        content_for_parsing, None, getattr(engine, "tokenizer", None),
     )
     if _eos_content is not None:
         reasoning_text, content_for_parsing, _private_tool_candidate = None, _eos_content, None
@@ -26560,10 +27152,12 @@ async def stream_completions_multi(
                 "error": {
                     "message": f"Stream generation failed: {e}",
                     "type": "server_error",
-                    "code": "internal_error",
+                    "code": e.code if isinstance(e, MetalResourceExhausted) else "internal_error",
                 },
             }
             yield f"data: {json.dumps(error_data)}\n\n"
+            if isinstance(e, MetalResourceExhausted):
+                return
 
     yield "data: [DONE]\n\n"
 
@@ -26729,6 +27323,51 @@ async def _stream_with_keepalive(
         # producer already ended. Retrieve completed exceptions too, and wait
         # for cancellation cleanup before abandoning the owned next-item task.
         await asyncio.gather(pending, return_exceptions=True)
+
+
+async def _generation_stream_response(engine, events):
+    """Catch immediate HY4 allocation failures before committing HTTP 200."""
+    if not isinstance(engine, SimpleEngine) or not engine._llm_lyber_lane({}):
+        return StreamingResponse(events, media_type="text/event-stream")
+
+    # Chat and Responses announce the role or response ID before generation.
+    # A token or a prefill keepalive commits the normal streaming response.
+    prefix = []
+    try:
+        async for frame in events:
+            if not prefix and frame.startswith("event: response.created\n"):
+                prefix.append(frame)
+                continue
+            _, _, data = frame.partition("data: ")
+            if data.startswith("{"):
+                payload = json.loads(data)
+                error = payload.get("error") or {}
+                if error.get("type") == "server_error":
+                    from starlette.responses import JSONResponse
+
+                    await events.aclose()
+                    status = 503 if error.get("code") == MetalResourceExhausted.code else 500
+                    return JSONResponse({"error": error}, status_code=status)
+                choices = payload.get("choices") or []
+                if not prefix and choices and choices[0].get("delta") == {"role": "assistant"}:
+                    prefix.append(frame)
+                    continue
+            prefix.append(frame)
+            break
+    except BaseException:
+        await events.aclose()
+        raise
+
+    async def replay():
+        try:
+            for frame in prefix:
+                yield frame
+            async for frame in events:
+                yield frame
+        finally:
+            await events.aclose()
+
+    return StreamingResponse(replay(), media_type="text/event-stream")
 
 
 async def _terminal_finish_guard(
@@ -28219,10 +28858,12 @@ async def stream_chat_completion(
                     e, prefix="Stream generation failed"
                 ),
                 "type": "server_error",
-                "code": "internal_error",
+                "code": e.code if isinstance(e, MetalResourceExhausted) else "internal_error",
             },
         }
         yield f"data: {json.dumps(error_data)}\n\n"
+        if isinstance(e, MetalResourceExhausted):
+            return
         # M8: Send usage even on error so client gets partial token counts
         if include_usage and (prompt_tokens > 0 or completion_tokens > 0):
             _err_usage = Usage(
@@ -28324,14 +28965,23 @@ async def stream_chat_completion(
             # parser-truncated raw candidate instead of an incomplete content
             # accumulator. Preserve any native pre-call visible prose.
             parse_text = _early_stopped_tool_text
+            # The stop candidate is content-only only when the reasoning
+            # parser split it; otherwise it still carries the private rail.
+            _tool_parse_source = (
+                "content" if request_parser and not _allow_reasoning_tools
+                else "raw"
+            )
         elif request_parser and accumulated_content.strip():
             parse_text = accumulated_content.strip()
+            _tool_parse_source = "content"
         elif request_parser and accumulated_reasoning.strip():
             # Only native private-rail tool dialects may promote reasoning.
             # Qwen examples remain reasoning, even when their JSON is valid.
             parse_text = accumulated_reasoning.strip() if _allow_reasoning_tools else ""
+            _tool_parse_source = "reasoning"
         else:
             parse_text = _strip_think_for_tool_parse(accumulated_text)
+            _tool_parse_source = "raw"
         cleaned_text, tool_calls = _parse_tool_calls_with_parser(
             (
                 parse_text if request_parser and not _allow_reasoning_tools
@@ -28343,28 +28993,20 @@ async def stream_chat_completion(
             # but ONLY the portion that wasn't already streamed.
             # streamed_content tracks what was ACTUALLY yielded to the client
             # (not just accumulated — content in the same delta as a tool marker
-            # may be accumulated but never yielded due to buffering).
-            unemitted_content = None
-            if (
-                cleaned_text
-                and cleaned_text.strip()
-            ):
-                already_sent = streamed_content.strip()
-                candidate = cleaned_text.strip()
-                if not already_sent:
-                    # Nothing was streamed yet — emit all cleaned content
-                    unemitted_content = candidate
-                elif candidate.startswith(already_sent):
-                    # Subtract the already-streamed portion. Leading whitespace
-                    # of the remainder is INTERNAL to the full text (e.g. the
-                    # \n\n paragraph separator before the flushed portion) —
-                    # stripping it glued paragraphs together in clients.
-                    remainder = candidate[len(already_sent) :]
-                    unemitted_content = remainder if remainder.strip() else None
-                else:
-                    # Content doesn't overlap (rare: reasoning redirect, etc.)
-                    # Emit the full candidate only if nothing was sent
-                    unemitted_content = candidate if not content_was_emitted else None
+            # may be accumulated but never yielded due to buffering). Leading
+            # whitespace of the remainder is INTERNAL to the full text (e.g. the
+            # \n\n paragraph separator before the flushed portion) and is kept.
+            unemitted_content = (
+                _unstreamed_visible_suffix(
+                    _tool_turn_visible_prose(
+                        cleaned_text,
+                        request_parser,
+                        parse_source=_tool_parse_source,
+                    ),
+                    streamed_content,
+                )
+                or None
+            )
 
             if unemitted_content:
                 content_chunk = ChatCompletionChunk(
@@ -28613,6 +29255,7 @@ async def stream_chat_completion(
         not tool_calls_emitted
         and not content_was_emitted
         and not m3_reasoning_only_answer_enabled
+        and not _TOOL_CALL_REJECTED.get()
         and m3_tools_fallback_answer_budget is not None
         and accumulated_reasoning.strip()
     ):
@@ -30612,7 +31255,7 @@ async def stream_responses_api(
                 "error": {
                     "type": "server_error",
                     "message": f"Stream generation failed: {e}",
-                    "code": "internal_error",
+                    "code": e.code if isinstance(e, MetalResourceExhausted) else "internal_error",
                 },
             },
         )
@@ -30634,7 +31277,10 @@ async def stream_responses_api(
                     "id": response_id,
                     "object": "response",
                     "status": "failed",
-                    "error": {"type": "server_error", "message": str(e)},
+                    "error": {
+                        "type": "server_error", "message": str(e),
+                        **({"code": e.code} if isinstance(e, MetalResourceExhausted) else {}),
+                    },
                     **_err_usage,
                 },
             },
@@ -30699,6 +31345,7 @@ async def stream_responses_api(
     tool_calls = None
     cleaned_text = full_text
     _tool_parse_from_reasoning_only = False
+    _tool_parse_source = "raw"
     if tool_call_active:
         # Use content-only text when reasoning parser separated it (avoids losing
         # tool calls that appear inside <think> blocks during regex stripping).
@@ -30707,11 +31354,17 @@ async def stream_responses_api(
             # See Chat Completions sibling: the stop point precedes processing
             # the close-marker delta, so use the complete truncated raw call.
             parse_text = _early_stopped_tool_text
+            _tool_parse_source = (
+                "content" if request_parser and not _allow_reasoning_tools
+                else "raw"
+            )
         elif request_parser and accumulated_content.strip():
             parse_text = accumulated_content.strip()
+            _tool_parse_source = "content"
         elif request_parser and accumulated_reasoning.strip():
             parse_text = accumulated_reasoning.strip() if _allow_reasoning_tools else ""
             _tool_parse_from_reasoning_only = True
+            _tool_parse_source = "reasoning"
         else:
             parse_text = _strip_think_for_tool_parse(full_text)
         cleaned_text, tool_calls = _parse_tool_calls_with_parser(
@@ -30852,6 +31505,7 @@ async def stream_responses_api(
 
     _rearm_reasoning_answer = bool(
         not tool_calls
+        and not _TOOL_CALL_REJECTED.get()
         and not (_fallback_visible_content or "").strip()
         and not reasoning_only_answer_enabled
         and reasoning_tools_fallback_answer_budget is not None
@@ -30863,6 +31517,7 @@ async def stream_responses_api(
         not tool_calls
         and not (_fallback_visible_content or "").strip()
         and not m3_reasoning_only_answer_enabled
+        and not _TOOL_CALL_REJECTED.get()
         and m3_tools_fallback_answer_budget is not None
         and accumulated_reasoning.strip()
     ):
@@ -30896,15 +31551,16 @@ async def stream_responses_api(
     display_text = ""
 
     if tool_calls:
-        # Apply reasoning parser to the cleaned (pre-tool-call) text
-        if request_parser and cleaned_text:
-            reasoning_text, content_text = request_parser.extract_reasoning(
-                cleaned_text
-            )
-            if content_text:
-                cleaned_text = content_text
-            elif reasoning_text:
-                cleaned_text = ""
+        # Separate reasoning from the cleaned (pre-tool-call) text only when
+        # the parser was fed the raw stream. Content-only text is already
+        # visible; re-splitting it with a parser seeded inside an implicit
+        # <think> rail classified it as reasoning and dropped the prose that
+        # shared a delta with the first native tool marker.
+        cleaned_text = _tool_turn_visible_prose(
+            cleaned_text,
+            request_parser,
+            parse_source=_tool_parse_source,
+        )
 
         # A native tool parser may intentionally return no cleaned prose (GLM47
         # does so when a call is present). That cannot retract output_text bytes

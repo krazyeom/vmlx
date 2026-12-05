@@ -17,7 +17,7 @@ PREVIOUS_BUNDLE_DIR="$PANEL_DIR/.bundled-python.previous.$$"
 BUNDLE_PUBLISHED=0
 STANDALONE_TARBALL=""
 JANG_LOCAL="${VMLX_JANG_TOOLS_SOURCE:-${VMLINUX_JANG_TOOLS_SOURCE:-$HOME/jang/jang-tools}}"
-JANG_MIN_VERSION="2.5.52"
+JANG_MIN_VERSION="2.5.53"
 JANG_SOURCE_COMMIT=""
 JANG_SOURCE_VERSION=""
 VMLX_SOURCE_COMMIT=""
@@ -303,7 +303,14 @@ echo "==> Upgrading pip..."
 # release currently has no macOS ARM wheel and would trigger a non-reproducible
 # source build. OpenCV's packages share the cv2 namespace and must not coexist.
 #
-MLX_VERSION="0.32.3"
+MLX_VERSION="$("$PYTHON" "$SCRIPT_DIR/mlx-runtime.py" version)"
+"$PYTHON" - "$SCRIPT_DIR/bundled-python-constraints.txt" "$BUNDLE_DIR/runtime-constraints.txt" "$MLX_VERSION" <<'PY'
+from pathlib import Path
+import sys
+source, target, version = sys.argv[1:]
+Path(target).write_text(Path(source).read_text() + f"\nmlx=={version}\nmlx-metal=={version}\n")
+PY
+export PIP_CONSTRAINT="$BUNDLE_DIR/runtime-constraints.txt"
 MLX_LM_VERSION="0.31.3"
 MLX_VLM_VERSION="0.5.0"
 MFLUX_VERSION="0.23.0"
@@ -360,17 +367,71 @@ MLX_WHEEL_PLATFORM="$(detect_mlx_wheel_platform)"
 WHEELHOUSE="$BUNDLE_DIR/wheelhouse"
 mkdir -p "$WHEELHOUSE"
 echo "==> Installing MLX $MLX_VERSION wheels for $MLX_WHEEL_PLATFORM..."
-"$PYTHON" -m pip download --only-binary=:all: --no-deps \
-  --dest "$WHEELHOUSE" \
-  --platform "$MLX_WHEEL_PLATFORM" \
-  --implementation cp --python-version 312 --abi cp312 \
-  "mlx==$MLX_VERSION"
-"$PYTHON" -m pip download --only-binary=:all: --no-deps \
-  --dest "$WHEELHOUSE" \
-  --platform "$MLX_WHEEL_PLATFORM" \
-  --implementation py --python-version 312 --abi none \
-  "mlx-metal==$MLX_VERSION"
-"$PYTHON" -m pip install "$WHEELHOUSE"/mlx-"$MLX_VERSION"-*.whl "$WHEELHOUSE"/mlx_metal-"$MLX_VERSION"-*.whl
+MLX_CACHE_ROOT="${VMLX_MLX_BUILD_CACHE:-$HOME/Library/Caches/vmlx/mlx-runtime}"
+MLX_WHEEL_SOURCE="${VMLX_MLX_WHEELHOUSE:-$MLX_CACHE_ROOT/wheels/$MLX_VERSION/$MLX_WHEEL_PLATFORM}"
+if [ -z "${VMLX_MLX_WHEELHOUSE:-}" ]; then
+  "$PYTHON" "$SCRIPT_DIR/mlx-runtime.py" prepare \
+    --platform "$MLX_WHEEL_PLATFORM" --output "$MLX_WHEEL_SOURCE" \
+    --build-root "$MLX_CACHE_ROOT/builds"
+fi
+"$PYTHON" "$SCRIPT_DIR/mlx-runtime.py" verify \
+  --platform "$MLX_WHEEL_PLATFORM" --output "$MLX_WHEEL_SOURCE"
+cp "$MLX_WHEEL_SOURCE"/mlx-"$MLX_VERSION"-*"$MLX_WHEEL_PLATFORM".whl "$WHEELHOUSE/"
+cp "$MLX_WHEEL_SOURCE"/mlx_metal-"$MLX_VERSION"-*"$MLX_WHEEL_PLATFORM".whl "$WHEELHOUSE/"
+cp "$MLX_WHEEL_SOURCE/mlx-wheel-provenance.json" "$BUNDLE_DIR/"
+cp "$SCRIPT_DIR/mlx-runtime.json" "$BUNDLE_DIR/"
+"$PYTHON" -m pip install --no-deps "$WHEELHOUSE"/mlx-"$MLX_VERSION"-*.whl "$WHEELHOUSE"/mlx_metal-"$MLX_VERSION"-*.whl
+
+# PyPI mflux 0.23.0 declares `Requires-Dist: mlx>=0.32.0,<0.33.0 ; sys_platform == 'darwin'`
+# before upstream MLX 0.33.x was published on PyPI. Pre-stage mflux into $WHEELHOUSE
+# with its Darwin upper bound widened to <0.34.0 (and RECORD digest updated) so the
+# main dependency transaction below still resolves every mflux transitive requirement
+# under PIP_CONSTRAINT and `pip check` stays clean against MLX 0.33.x.
+"$PYTHON" -m pip download --only-binary=:all: --no-deps --dest "$WHEELHOUSE" "mflux==$MFLUX_VERSION"
+"$PYTHON" - "$WHEELHOUSE" "$MFLUX_VERSION" <<'PY'
+import base64
+import hashlib
+from pathlib import Path
+import re
+import sys
+import zipfile
+
+wh = Path(sys.argv[1])
+ver = sys.argv[2]
+matches = list(wh.glob(f"mflux-{ver}-*.whl"))
+if len(matches) != 1:
+    raise SystemExit(f"Expected exactly one mflux wheel in {wh}, found {matches}")
+whl = matches[0]
+tmp_whl = whl.with_suffix(".whl.patched")
+with zipfile.ZipFile(whl, "r") as zin:
+    meta_name = next(n for n in zin.namelist() if n.endswith(".dist-info/METADATA"))
+    rec_name = next(n for n in zin.namelist() if n.endswith(".dist-info/RECORD"))
+    meta_text = zin.read(meta_name).decode("utf-8")
+    patched_text, count = re.subn(
+        r"(?m)^(Requires-Dist:\s*mlx\b[^\n]*?)<0\.33\.0",
+        r"\1<0.34.0",
+        meta_text,
+    )
+    if count != 1:
+        raise SystemExit(f"Expected 1 mflux mlx<0.33.0 Requires-Dist line, got {count}")
+    patched_meta = patched_text.encode("utf-8")
+    digest = base64.urlsafe_b64encode(hashlib.sha256(patched_meta).digest()).rstrip(b"=").decode("ascii")
+    patched_rec_lines = [
+        f"{meta_name},sha256={digest},{len(patched_meta)}" if line.startswith(f"{meta_name},") else line
+        for line in zin.read(rec_name).decode("utf-8").splitlines()
+    ]
+    patched_rec = ("\n".join(patched_rec_lines) + "\n").encode("utf-8")
+    with zipfile.ZipFile(tmp_whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            if item.filename == meta_name:
+                zout.writestr(item, patched_meta)
+            elif item.filename == rec_name:
+                zout.writestr(item, patched_rec)
+            else:
+                zout.writestr(item, zin.read(item.filename))
+tmp_whl.replace(whl)
+PY
+"$PYTHON" -m pip install --no-deps "$WHEELHOUSE"/mflux-"$MFLUX_VERSION"-*.whl
 
 echo "==> Installing dependencies..."
 # Match the qualified native MiniCPM-V-4.7 processor environment. The former

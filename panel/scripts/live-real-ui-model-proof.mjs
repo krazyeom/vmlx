@@ -1097,8 +1097,13 @@ export function captureBundleGenerationContract(bundlePath) {
     || (includeStub && templateText.trim())
     || templateText.trim()
   )
-  const modelType = files['config.json']?.value?.model_type
+  const modelConfig = files['config.json']?.value
+  const modelType = modelConfig?.model_type
   const chatContract = files['jang_config.json']?.value?.chat
+  const samplingModes = objectRecord(
+    (files['jang_config.json']?.value ?? modelConfig?.jang_config ?? modelConfig?.jang)
+      ?.chat?.sampling_modes,
+  )
   const nativeEncoder = {
     encoder: chatContract?.encoder,
     encoder_fn: chatContract?.encoder_fn,
@@ -1156,8 +1161,9 @@ export function captureBundleGenerationContract(bundlePath) {
     defaults: resolveIndependentBundleGenerationDefaults(
       files['generation_config.json']?.value,
       files['jang_config.json']?.value,
-      files['config.json']?.value,
+      modelConfig,
     ),
+    sampling_modes: samplingModes ?? null,
     template: {
       tokenizer_chat_template_present:
         typeof tokenizerTemplate === 'string' && Boolean(tokenizerTemplate.trim()),
@@ -2592,8 +2598,9 @@ export function resolveDevElectronExecutable(panelRoot, env = process.env) {
       'Electron.app', 'Contents', 'MacOS', 'Electron')
 }
 
-// The SSD-only UI deliberately omits the RAM checkbox. Absence by itself is
-// not proof of Off: require its visible locked-Off policy or a real checkbox.
+// DFlash2 / DSpark lanes deliberately omit the RAM cache checkbox. Absence by
+// itself is not proof of Off: require a real checkbox, or positive evidence
+// that the section rendered without one (the sibling SSD cache checkbox).
 export function visiblePagedCachePolicy({ present, checked, disabled, policyVisible }) {
   return {
     established: present || policyVisible,
@@ -4165,6 +4172,19 @@ export function upsertBoundedDomSample(samples, state, sample, maxSamples, force
   return true
 }
 
+function persistedThinkingFlip(result) {
+  const initial = result?.requestedEnableThinking
+  const flip = result?.midConvReasoningFlip
+  if (
+    typeof initial === 'boolean'
+    && flip?.requested === true
+    && flip.buttonFound === true
+    && flip.saved === true
+    && flip.persistedEnableThinkingAfterSave === !initial
+  ) return !initial
+  return null
+}
+
 export function validateReasoningEvidence(result, expectation = 'optional') {
   const failures = []
   // Recorded on the result so a run that leaned on never-empty notices is
@@ -4187,7 +4207,7 @@ export function validateReasoningEvidence(result, expectation = 'optional') {
   const domSamples = Array.isArray(result?.renderedDom?.samples)
     ? result.renderedDom.samples
     : []
-  let reasoningMessageCount = 0
+  const reasoningMessageIds = new Set()
   if (assistantIds.size !== expectedTurns || traces.length !== expectedTurns) {
     failures.push(
       `expected reasoning/content traces for exactly ${expectedTurns} primary assistant turns, got ${traces.length}`,
@@ -4390,11 +4410,11 @@ export function validateReasoningEvidence(result, expectation = 'optional') {
         .join('')
         .trim()
       if (persistedNonDelta && String(renderedNonDelta?.reasoningText || '').trim()) {
-        reasoningMessageCount += 1
+        reasoningMessageIds.add(String(row.messageId))
       }
       continue
     }
-    reasoningMessageCount += 1
+    reasoningMessageIds.add(String(row.messageId))
     const progressiveReasoningDeltaCount = reasoningEvents
       .filter((event) => String(event?.delta || '').length > 0)
       .length
@@ -4568,15 +4588,30 @@ export function validateReasoningEvidence(result, expectation = 'optional') {
       )
     }
   }
-  if (expectation === 'required' && reasoningMessageCount !== assistantIds.size) {
+  const thinkingAfterFlip = persistedThinkingFlip(result)
+  if (thinkingAfterFlip !== null) {
+    for (const [index, id] of [...assistantIds].entries()) {
+      const thinking = index === 0 ? result.requestedEnableThinking : thinkingAfterFlip
+      const dom = domMessages.find((message) => String(message?.messageId || '') === id)
+      const persisted = (result?.persistedReasoningByMessage?.[index] || [])
+        .some((segment) => typeof segment === 'string' && segment.trim())
+      const rendered = Boolean(String(dom?.reasoningText || '').trim())
+      if (thinking && expectation !== 'optional' && !reasoningMessageIds.has(id)) {
+        failures.push(`turn ${index + 1} required separate reasoning for Thinking On`)
+      }
+      if (!thinking && (reasoningMessageIds.has(id) || persisted || rendered)) {
+        failures.push(`turn ${index + 1} contained reasoning with Thinking Off`)
+      }
+    }
+  } else if (expectation === 'required' && reasoningMessageIds.size !== assistantIds.size) {
     failures.push(
-      `reasoning was required on all ${expectedTurns} turns but separate reasoning appeared on ${reasoningMessageCount}`,
+      `reasoning was required on all ${expectedTurns} turns but separate reasoning appeared on ${reasoningMessageIds.size}`,
     )
   }
-  if (expectation === 'none' && reasoningMessageCount > 0) {
+  if (thinkingAfterFlip === null && expectation === 'none' && reasoningMessageIds.size > 0) {
     failures.push('reasoning was disabled but reasoning deltas were observed')
   }
-  if (expectation === 'none' && domMessages.some((message) => String(message?.reasoningText || '').trim())) {
+  if (thinkingAfterFlip === null && expectation === 'none' && domMessages.some((message) => String(message?.reasoningText || '').trim())) {
     failures.push('reasoning was disabled but a visible reasoning rail was rendered')
   }
   if (result && typeof result === 'object') {
@@ -4929,6 +4964,19 @@ export function validateGenerationDefaultsEvidence(result) {
     ? result.resolvedSamplingRecords
     : [])
     .filter((record) => record?.values && typeof record.values === 'object')
+  const thinkingAfterFlip = persistedThinkingFlip(result)
+  const samplingModes = result?.bundleGenerationContract?.sampling_modes
+  const modeFor = (thinking) => thinking
+    ? samplingModes?.thinking
+    : (samplingModes?.instruct_nothinking ?? samplingModes?.instruct)
+  const requestMode = (messageId) => {
+    if (thinkingAfterFlip === null) return null
+    const index = (result?.assistantMessageIds || [])
+      .map(String)
+      .indexOf(String(messageId || ''))
+    if (index < 0) return null
+    return index === 0 ? result.requestedEnableThinking : thinkingAfterFlip
+  }
   const explicit = result?.requestContract?.samplingOverrides || {}
   // Adaptive MTP never pins the sampler: an active runtime must report the
   // compatible-only request policy and the bundle/explicit sampler must be
@@ -5098,6 +5146,10 @@ export function validateGenerationDefaultsEvidence(result) {
         ) {
           failures.push(`UI turn ${turn} resolved log lacks exact server-emitted request/message correlation`)
         }
+        const thinking = requestMode(record.message_id)
+        if (thinking !== null && record.values.enable_thinking !== thinking) {
+          failures.push(`UI turn ${turn} resolved request did not use the persisted thinking mode`)
+        }
       }
     }
   }
@@ -5114,12 +5166,7 @@ export function validateGenerationDefaultsEvidence(result) {
   const explicitTemperatureEntry = explicitFields.find(
     ([key]) => key === 'temperature',
   )
-  const effectiveTemperature = explicitTemperatureEntry
-    ? explicitTemperatureEntry[1]
-    : nativeMtpGreedy
-      ? 0
-      : defaults.temperature
-  const greedyRequest = Number(effectiveTemperature) === 0
+  const initialMode = thinkingAfterFlip === null ? null : modeFor(result.requestedEnableThinking)
   for (const [bundleKey, engineKey, uiKey, resolvedKey] of mapping) {
     const expected = defaults[bundleKey]
     if (expected == null) continue
@@ -5137,7 +5184,10 @@ export function validateGenerationDefaultsEvidence(result) {
       ? result?.requestContract?.requestMaxTokens
       : undefined
     const requestOverride = maxTokensOverride ?? (overrideEntry ? overrideEntry[1] : undefined)
-    const uiExpected = requestOverride ?? effectiveExpected
+    const modeValue = (mode) => bundleKey === 'maxNewTokens'
+      ? undefined
+      : numericField(mode, resolvedKey)
+    const uiExpected = requestOverride ?? modeValue(initialMode) ?? effectiveExpected
     const rendererValue = rendererDefaults?.[bundleKey]
     if (!approximatelyEqual(Number(rendererValue), Number(expected))) {
       failures.push(`renderer default ${bundleKey}=${rendererValue} does not match bundle ${expected}`)
@@ -5164,51 +5214,37 @@ export function validateGenerationDefaultsEvidence(result) {
       failures.push(`health effective ${engineKey}=${healthValue} does not match effective startup default ${effectiveExpected}`)
     }
     if (requestCorrelationVerified) {
-      // Greedy neutralization applies only to values the request did NOT set.
-      const greedyNeutralized = greedyRequest && requestOverride == null
-      const resolvedExpected = greedyNeutralized && engineKey === 'top_p'
-        ? 1
-        : requestOverride ?? effectiveExpected
-      const greedyOmitted = greedyNeutralized && engineKey === 'top_k'
-      const resolvedValue = numericField(resolved, resolvedKey, engineKey, bundleKey, uiKey)
-      const resolvedSentinelOmitted = (
-        (engineKey === 'top_k' || engineKey === 'min_p')
-        && Number(resolvedExpected) === 0
-        && (resolvedValue === undefined || resolvedValue === null)
-      )
-      const resolvedGreedyOmitted = greedyOmitted
-        && (resolvedValue === undefined || resolvedValue === null)
-      if (
-        !resolvedSentinelOmitted
-        && !resolvedGreedyOmitted
-        && !approximatelyEqual(Number(resolvedValue), Number(resolvedExpected))
-      ) {
-        failures.push(`resolved request ${engineKey}=${resolvedValue} does not match ${resolvedExpected}`)
-      }
-      resolvedRecords.forEach((record, index) => {
-        const turnValue = numericField(
-          record.values,
-          resolvedKey,
-          engineKey,
-          bundleKey,
-          uiKey,
+      const checkResolved = (values, messageId, label) => {
+        const thinking = requestMode(messageId)
+        const mode = thinking === null ? null : modeFor(thinking)
+        const effectiveTemperature = explicitTemperatureEntry?.[1] ?? (
+          nativeMtpGreedy ? 0 : numericField(mode, 'temperature') ?? defaults.temperature
         )
-        const turnSentinelOmitted = (
+        // Greedy neutralization only applies to values the request omitted.
+        const greedyNeutralized = Number(effectiveTemperature) === 0 && requestOverride == null
+        const resolvedExpected = greedyNeutralized && engineKey === 'top_p'
+          ? 1
+          : requestOverride ?? modeValue(mode) ?? effectiveExpected
+        const turnValue = numericField(values, resolvedKey, engineKey, bundleKey, uiKey)
+        const sentinelOmitted = (
           (engineKey === 'top_k' || engineKey === 'min_p')
           && Number(resolvedExpected) === 0
-          && (turnValue === undefined || turnValue === null)
+          && turnValue == null
         )
-        const turnGreedyOmitted = greedyOmitted
-          && (turnValue === undefined || turnValue === null)
+        const greedyOmitted = greedyNeutralized && engineKey === 'top_k' && turnValue == null
         if (
-          !turnSentinelOmitted
-          && !turnGreedyOmitted
+          !sentinelOmitted
+          && !greedyOmitted
           && !approximatelyEqual(Number(turnValue), Number(resolvedExpected))
         ) {
           failures.push(
-            `resolved request record ${index + 1} ${engineKey}=${turnValue} does not match ${resolvedExpected}`,
+            `${label} ${engineKey}=${turnValue} does not match ${resolvedExpected}`,
           )
         }
+      }
+      checkResolved(resolved, resolvedRecords.at(-1)?.message_id, 'resolved request')
+      resolvedRecords.forEach((record, index) => {
+        checkResolved(record.values, record.message_id, `resolved request record ${index + 1}`)
       })
     }
   }
@@ -5245,6 +5281,12 @@ export function validateGenerationDefaultsEvidence(result) {
     ) {
       failures.push('mid-conversation reasoning effort was not visibly changed and persisted')
     }
+  } else if (
+    result?.midConvReasoningFlip?.requested === true
+    && typeof result?.requestedEnableThinking === 'boolean'
+    && thinkingAfterFlip === null
+  ) {
+    failures.push('mid-conversation thinking mode was not visibly changed and persisted')
   }
   if (result?.requestedBuiltinTools === true) {
     const storedToolExpectations = [
@@ -5308,6 +5350,21 @@ export function validateGenerationDefaultsEvidence(result) {
   return failures
 }
 
+function dflash2SessionCacheFromHealth(health) {
+  const draft = health?.speculative_decoding
+  const cache = health?.cache?.dflash2_cache
+  return health?.engine_type === 'simple'
+    && draft?.enabled === true
+    && draft.draft_model_loaded === true
+    && cache && typeof cache === 'object'
+    ? cache
+    : null
+}
+
+function hasDflash2SessionSsd(cache) {
+  return Boolean(cache?.ssd && typeof cache.ssd === 'object')
+}
+
 export function validateServerCacheEvidence(result) {
   const failures = []
   if (result?.requestedServerCacheControls !== true) return failures
@@ -5317,6 +5374,7 @@ export function validateServerCacheEvidence(result) {
   const argv = Array.isArray(evidence.argv) ? evidence.argv.map(String) : []
   const visible = evidence.initialCacheControls || {}
   const nativeCache = health?.native_cache || {}
+  const dflash2Cache = dflash2SessionCacheFromHealth(health)
   const promptDiskOnly = nativeCache.prompt_disk_l2_configured === true
     && nativeCache.block_disk_l2_configured !== true
   const requestedBlockDiskPercent = result?.requestedBlockDiskCacheMaxPercent
@@ -5373,7 +5431,13 @@ export function validateServerCacheEvidence(result) {
     }
     if (config.enableBlockDiskCache !== true) failures.push('persisted session config did not enable block disk cache')
     if (!argv.includes('--enable-block-disk-cache')) failures.push('engine argv omitted --enable-block-disk-cache')
-    if (nativeCache.block_disk_l2 !== true) failures.push('/health did not report native_cache.block_disk_l2=true')
+    if (dflash2Cache) {
+      if (!hasDflash2SessionSsd(dflash2Cache)) {
+        failures.push('/health did not report the DFlash2 session SSD cache')
+      }
+    } else if (nativeCache.block_disk_l2 !== true) {
+      failures.push('/health did not report native_cache.block_disk_l2=true')
+    }
   }
   if (requestedBlockDiskPercent != null) {
     if (promptDiskOnly) {
@@ -5416,9 +5480,9 @@ export function validateServerCacheEvidence(result) {
     if (argv.includes('--block-disk-cache-max-gb')) {
       failures.push('engine argv emitted a flat GB cap that overrides the requested SSD percentage')
     }
-    const blockDiskStats = health?.cache?.block_disk_cache
-      || health?.block_disk_cache
-      || {}
+    const blockDiskStats = (dflash2Cache
+      ? dflash2Cache.ssd
+      : health?.cache?.block_disk_cache || health?.block_disk_cache) || {}
     const finiteBudgetRecorded = Number(blockDiskStats.max_size_gb) > 0
       || Number(blockDiskStats.max_size_bytes) > 0
       || Number(blockDiskStats.global_budget?.max_size_bytes) > 0
@@ -5428,6 +5492,12 @@ export function validateServerCacheEvidence(result) {
   }
   if (typeof config.enablePrefixCache !== 'boolean') {
     failures.push('persisted session config omitted enablePrefixCache')
+  } else if (dflash2Cache) {
+    if (!argv.includes('--disable-prefix-cache')
+      || nativeCache.prefix !== false
+      || nativeCache.block_disk_l2 === true) {
+      failures.push('DFlash2 session cache did not exclude generic prefix and block caches')
+    }
   } else {
     if (config.enablePrefixCache) {
       if (argv.includes('--disable-prefix-cache')) {
@@ -5450,7 +5520,9 @@ export function validateServerCacheEvidence(result) {
     if (Boolean(nativeCache.paged) !== config.usePagedCache) {
       failures.push('/health native paged state does not match persisted session config')
     }
-    if (!promptDiskOnly && Boolean(nativeCache.block_disk_only) !== !config.usePagedCache) {
+    if (dflash2Cache && config.usePagedCache) {
+      failures.push('DFlash2 session SSD cannot be verified as a generic paged cache')
+    } else if (!dflash2Cache && !promptDiskOnly && Boolean(nativeCache.block_disk_only) !== !config.usePagedCache) {
       failures.push('/health block-disk-only state does not match persisted paged-cache state')
     }
   }
@@ -5513,6 +5585,18 @@ export function validateNativeMtpSurfaceParity(result) {
     failures.push('/health mtp.index_has_mtp_tensors is not a boolean, so UI/engine MTP parity is unverifiable')
     return failures
   }
+  const externalLiLiCorr = mtp.runtime_adapter === 'nemotron_lilicorr'
+  const visibleLiLiCorr = surface.adapter === 'nemotron_lilicorr'
+  if (visibleLiLiCorr && requestedMode === 'adaptive'
+      && (!externalLiLiCorr || mtp.runtime_active !== true)) {
+    failures.push('Adaptive LiLiCorr was selected but /health does not attest an active LiLiCorr adapter')
+  }
+  if (externalLiLiCorr && !visibleLiLiCorr) {
+    failures.push('/health reports LiLiCorr but the visible selector was not labelled LiLiCorr')
+  }
+  if (visibleLiLiCorr && requestedMode != null && selection?.persistedKey !== 'lilicorrMode') {
+    failures.push('LiLiCorr mode did not persist in its own session setting')
+  }
   const runtimeUnwired = mtp.status === 'weights_present_runtime_unwired'
     && mtp.runtime_supported === false
     && mtp.runtime_available === false
@@ -5528,7 +5612,7 @@ export function validateNativeMtpSurfaceParity(result) {
     if (surface.labelVisible === true || surface.modeSelectPresent === true) {
       failures.push(`engine reports native MTP ${inconsistentArtifact ? 'artifact inconsistent' : 'runtime unwired'} but the UI rendered a Native MTP control`)
     }
-  } else if (mtp.index_has_mtp_tensors === true) {
+  } else if (mtp.index_has_mtp_tensors === true || externalLiLiCorr || (visibleLiLiCorr && requestedMode === 'off')) {
     if (surface.labelVisible !== true) {
       failures.push('engine reports MTP weights in the bundle but the UI rendered no Native MTP control')
     }
@@ -5594,9 +5678,21 @@ export function correlateTerminalResponseToCacheExecution({
   const schedulerStats = cacheSnapshot?.scheduler
     || cacheSnapshot?.scheduler_stats
     || {}
-  const execution = schedulerStats.last_cache_execution
+  const scheduled = schedulerStats.last_cache_execution
     || schedulerStats.batch_generator?.last_cache_execution
-    || null
+  const lastRequest = cacheSnapshot?.last_request
+  const dflashTiming = lastRequest?.engine_type === 'simple'
+    && lastRequest.method === 'stream_chat'
+    && lastRequest.speculative?.kind === 'dflash2'
+    && lastRequest.aborted === false
+    && Boolean(lastRequest.finish_reason)
+    && Number.isSafeInteger(lastRequest.prefill?.tokens)
+  const execution = scheduled || (dflashTiming
+    ? { ...lastRequest, prefill_tokens: lastRequest.prefill.tokens }
+    : null)
+  const correlationSource = scheduled
+    ? 'chat_complete_response_id_to_scheduler_last_cache_execution'
+    : 'chat_complete_response_id_to_simple_dflash2_last_request'
   const terminalResponseId = String(terminal?.responseId || '')
   const executionRequestId = String(execution?.request_id || '')
   const messageId = String(terminal?.messageId || '')
@@ -5615,8 +5711,7 @@ export function correlateTerminalResponseToCacheExecution({
         request_id: executionRequestId,
         terminal_response_id: terminalResponseId,
         message_id: expectedAssistantMessageId,
-        correlation_source:
-          'chat_complete_response_id_to_scheduler_last_cache_execution',
+        correlation_source: correlationSource,
       }
     : null
   return {
@@ -5663,8 +5758,18 @@ export function isCacheRequestCorrelationVerified(result) {
       && String(row.userMessageId || '') === String(uiTurn.userMessageId || '')
       && String(observation.message_id || '') === String(uiTurn.assistantMessageId || '')
       && String(observation.proof_request_id || '') === String(uiTurn.proofRequestId || '')
-      && observation.correlation_source
-        === 'chat_complete_response_id_to_scheduler_last_cache_execution'
+      && (
+        observation.correlation_source === 'chat_complete_response_id_to_scheduler_last_cache_execution'
+        || (
+          observation.correlation_source === 'chat_complete_response_id_to_simple_dflash2_last_request'
+          && observation.engine_type === 'simple'
+          && observation.method === 'stream_chat'
+          && observation.speculative?.kind === 'dflash2'
+          && observation.aborted === false
+          && Boolean(observation.finish_reason)
+          && observation.prefill?.tokens === observation.prefill_tokens
+        )
+      )
     )
   })
 }
@@ -5681,7 +5786,7 @@ export function validateRequestCorrelatedCacheEvidence(result) {
   }
   if (!isCacheRequestCorrelationVerified(result)) {
     failures.push(
-      'UI terminal response IDs do not exactly match scheduler.last_cache_execution.request_id for every turn',
+      'UI terminal response IDs do not exactly match the backend cache record for every turn',
     )
   }
   let positiveReuseTurns = 0
@@ -6749,6 +6854,7 @@ export function validateRawChannelOrder(
   roundIndex,
   label,
   reasoningRequested = false,
+  finalReasoningAllowed = false,
 ) {
   const failures = []
   const channels = Array.isArray(parsed?.orderedChannels)
@@ -6793,13 +6899,23 @@ export function validateRawChannelOrder(
         `${label} raw stream does not preserve progressive reasoning before tool output`,
       )
     }
-  } else if (
-    nonterminal.length < 2
-    || nonterminal.some((channel) => channel !== 'content')
-  ) {
-    failures.push(
-      `${label} raw final answer is not a progressive content-only stream`,
-    )
+  } else {
+    const firstContent = nonterminal.indexOf('content')
+    const prefix = nonterminal.slice(0, firstContent)
+    const visible = nonterminal.slice(firstContent)
+    if (
+      firstContent === -1 || visible.length < 2
+      || visible.some((channel) => channel !== 'content')
+      || (prefix.length > 0 && (
+        !finalReasoningAllowed || prefix.some((channel) => channel !== 'reasoning')
+      ))
+    ) {
+      failures.push(
+        finalReasoningAllowed
+          ? `${label} raw final answer does not stream visible content after its optional reasoning prefix`
+          : `${label} raw final answer is not a progressive content-only stream`,
+      )
+    }
   }
   return failures
 }
@@ -7465,8 +7581,28 @@ function captureHeadersAreSanitized(headers) {
   })
 }
 
+function hasBoundNativeFinalReasoning(value, result) {
+  if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(value?.native_reasoning_effort)) return false
+  try {
+    const recorded = value.identity.bundle.before.files
+    const config = readFileSync(path.join(result.modelPath, 'config.json'), 'utf8')
+    const template = readFileSync(path.join(result.modelPath, 'chat_template.jinja'), 'utf8')
+    return ['inkling2', 'inkling2_loop'].includes(JSON.parse(config).model_type)
+      && sha256Text(config) === recorded['config.json']?.sha256
+      && sha256Text(template) === recorded['chat_template.jinja']?.sha256
+      && template.includes('reasoning_effort')
+      && !template.includes('enable_thinking')
+  } catch {
+    return false
+  }
+}
+
 function validateRawMatrixCapture(value, result, contract) {
   const failures = []
+  const finalReasoningAllowed = hasBoundNativeFinalReasoning(value, result)
+  if (value?.native_reasoning_effort != null && !finalReasoningAllowed) {
+    failures.push('paired matrix native effort is not bound to the loaded Inkling template')
+  }
   const rawCapture = value?.raw_capture || {}
   if (
     rawCapture.enabled !== true
@@ -7631,6 +7767,7 @@ function validateRawMatrixCapture(value, result, contract) {
         roundIndex,
         label,
         request?.enable_thinking === true,
+        finalReasoningAllowed && request?.enable_thinking === true,
       ))
     }
     if (
@@ -7743,6 +7880,13 @@ export function validatePairedApiEvidence(result) {
     failures.push('paired raw API metadata does not match its safely reopened artifact bytes')
   }
   const value = reopened.value || {}
+  if (
+    value.schema !== 'vmlx-agentic-protocol-matrix-v2'
+    || Number(value.schema_version) !== 2
+  ) {
+    failures.push('paired API artifact is not the exact passing vmlx-agentic-protocol-matrix-v2 run')
+    return failures
+  }
   const contract = expectedPairedApiContract(result)
   if (!contract.valid) {
     failures.push(
@@ -7750,9 +7894,7 @@ export function validatePairedApiEvidence(result) {
     )
   }
   if (
-    value.schema !== 'vmlx-agentic-protocol-matrix-v2'
-    || Number(value.schema_version) !== 2
-    || value.pass !== true
+    value.pass !== true
     || value.run_id !== result?.run_id
     || value.requested_model !== result?.servedModel
     || path.resolve(value.repo_root || '') !== realpathSync(repoDir)
@@ -9538,9 +9680,15 @@ async function main() {
             visible: isVisible(card),
             text: (card.textContent || '').replace(/\\s+/g, ' ').trim(),
           }));
+          // The ordered timeline interleaves reasoning and tool cards with
+          // the answer. Keep their independently captured evidence separate.
+          const proseAnswer = answer?.cloneNode(true);
+          proseAnswer?.querySelectorAll(
+            '[data-vmlx-proof-reasoning-rail], [data-vmlx-proof-tool-card], [data-vmlx-proof-tool-container], .code-header'
+          ).forEach((element) => element.remove());
           const currencyOccurrences = [];
-          if (answer) {
-            const walker = document.createTreeWalker(answer, NodeFilter.SHOW_TEXT);
+          if (proseAnswer) {
+            const walker = document.createTreeWalker(proseAnswer, NodeFilter.SHOW_TEXT);
             let node;
             while ((node = walker.nextNode())) {
               const text = node.nodeValue || '';
@@ -9554,10 +9702,6 @@ async function main() {
               }
             }
           }
-          const proseAnswer = answer?.cloneNode(true);
-          proseAnswer?.querySelectorAll(
-            '[data-vmlx-proof-tool-card], [data-vmlx-proof-tool-container], .code-header'
-          ).forEach((element) => element.remove());
           // The code-block language/copy header is renderer chrome, not model
           // output.  Keep the rendered <code> body in the persisted-content
           // linkage check while excluding that UI-owned label and button.
@@ -9598,10 +9742,10 @@ async function main() {
             reasoningKatexErrorCounts: reasoningEvidence.map(
               (segment) => segment.katexErrorCount
             ),
-            html: answer?.innerHTML || '',
-            katexCount: answer?.querySelectorAll('.katex').length || 0,
-            katexErrorCount: answer?.querySelectorAll('.katex-error').length || 0,
-            katexAnnotations: [...(answer?.querySelectorAll(
+            html: proseAnswer?.innerHTML || '',
+            katexCount: proseAnswer?.querySelectorAll('.katex').length || 0,
+            katexErrorCount: proseAnswer?.querySelectorAll('.katex-error').length || 0,
+            katexAnnotations: [...(proseAnswer?.querySelectorAll(
               '.katex annotation[encoding="application/x-tex"]'
             ) || [])].map((annotation) => annotation.textContent || ''),
             currencyOccurrences,
@@ -9840,28 +9984,35 @@ async function main() {
           if (created.session?.type !== 'local') {
             throw new Error('real UI proof requires an Electron-managed local session');
           }
-          window.dispatchEvent(new CustomEvent('vmlx:navigate', {
+          const selectProofSession = () => window.dispatchEvent(new CustomEvent('vmlx:navigate', {
             detail: {
               mode: 'server',
               panel: 'session',
               sessionId: created.session.id,
             },
           }));
-          // The session/panel event stages the exact target, but a Sessions
-          // context refresh can restore Chat mode before React commits it. Use
-          // the same visible top-bar Server button a user clicks, then wait for
-          // the session-bound settings control. The previous event-only path
-          // timed out on the Chat quick-start screen without ever loading the
-          // model, even though the session itself had been created correctly.
+          selectProofSession();
+          // A fresh Chat screen only has the Servers & API sidebar entry.
           const serverModeButton = await waitFor(() => {
-            return [...document.querySelectorAll('button')].find((button) => (
-              button instanceof HTMLButtonElement
-              && isVisible(button)
-              && (button.textContent || '').replace(/\\s+/g, ' ').trim() === 'Server'
-            )) || null;
-          }, 'visible top-bar Server mode control');
+            const buttons = [...document.querySelectorAll('button')].filter((button) => (
+              button instanceof HTMLButtonElement && isVisible(button)
+            ));
+            return buttons.find((button) => (
+              (button.textContent || '').replace(/\\s+/g, ' ').trim() === 'Server'
+            )) || buttons.find((button) => button.getAttribute('aria-label') === 'Servers & API')
+              || null;
+          }, 'visible Server mode or Servers & API control');
+          const openedFromSidebar = serverModeButton.getAttribute('aria-label') === 'Servers & API';
           serverModeButton.scrollIntoView({ block: 'center' });
           serverModeButton.click();
+          if (openedFromSidebar) {
+            const cardSelector = '[data-vmlx-control="session-card-configure"][data-vmlx-session-id="'
+              + CSS.escape(created.session.id) + '"]';
+            await waitFor(() => [...document.querySelectorAll(
+              cardSelector + ',[data-vmlx-control="server-settings"]',
+            )].find((candidate) => isVisible(candidate)) || null, 'visible prepared server session');
+            selectProofSession();
+          }
           let sessionBeforeStart = await window.api.sessions.get(created.session.id);
           let sessionConfigBeforeProof = {};
           try {
@@ -10025,25 +10176,27 @@ async function main() {
               ) || null,
               'visible Speculative Decoding section before Start',
             );
-            const labelFor = (text) => [...(preDrawer?.querySelectorAll('label') || [])]
-              .find((label) => (
-                (label.innerText || '').replace(/\\s+/g, ' ').trim().startsWith(text)
-              ));
-            if (!labelFor('Native MTP')) {
+            const control = () => (
+              preDrawer?.querySelector('select[data-vmlx-control="setting-nativeMtpMode"]') || null
+            );
+            if (!isVisible(control())) {
               if (!(nativeSectionButton instanceof HTMLButtonElement)) {
-                throw new Error('Visible Native MTP section was not available before Start');
+                throw new Error('Visible speculative decoding section was not available before Start');
               }
               nativeSectionButton.scrollIntoView({ block: 'center' });
               nativeSectionButton.click();
               await waitFor(
-                () => labelFor('Native MTP') || null,
-                'visible Native MTP controls before Start',
+                () => isVisible(control()) ? control() : null,
+                'visible Native MTP or LiLiCorr mode before Start',
               );
             }
-            const setSelect = async (labelText, requestedValue) => {
-              const select = labelFor(labelText)?.querySelector('select');
+            const initialControl = control();
+            const controlLabel = initialControl?.closest('label')?.innerText || '';
+            const persistedKey = /lilicorr/i.test(controlLabel) ? 'lilicorrMode' : 'nativeMtpMode';
+            const setMode = async (requestedValue) => {
+              const select = control();
               if (!(select instanceof HTMLSelectElement) || select.disabled) {
-                throw new Error('Visible ' + labelText + ' control was not editable');
+                throw new Error('Visible speculative decoding mode was not editable');
               }
               const setter = Object.getOwnPropertyDescriptor(
                 HTMLSelectElement.prototype,
@@ -10054,7 +10207,7 @@ async function main() {
               select.dispatchEvent(new Event('change', { bubbles: true }));
               await waitFor(
                 () => select.value === requestedValue ? select : null,
-                'visible ' + labelText + ' to update',
+                'visible speculative decoding mode to update',
               );
               await new Promise((resolve) => setTimeout(resolve, 150));
               return select;
@@ -10062,7 +10215,7 @@ async function main() {
             const requestedMode = ${JSON.stringify(nativeMtpModeOverride)};
             const requestedDepth = ${JSON.stringify(nativeMtpDepthOverride)};
             if (requestedMode != null) {
-              await setSelect('Native MTP Mode', requestedMode);
+              await setMode(requestedMode);
             }
             const saveCandidates = [...(preDrawer?.querySelectorAll('button') || [])]
               .filter((button) => /^(save|save & restart|save and restart)$/i.test(
@@ -10081,19 +10234,20 @@ async function main() {
             const persisted = JSON.parse(reread?.config || '{}');
             if (
               requestedMode != null
-              && persisted.nativeMtpMode !== requestedMode
+              && persisted[persistedKey] !== requestedMode
             ) {
               throw new Error(
-                'Native MTP mode did not persist: ' + (persisted.nativeMtpMode || 'missing')
+                'Speculative decoding mode did not persist: ' + (persisted[persistedKey] || 'missing')
               );
             }
             nativeMtpSelection = {
               requested: true,
               requestedMode,
               requestedDepth,
-              selectedMode: labelFor('Native MTP')?.querySelector('select')?.value || null,
+              selectedMode: control()?.value || null,
               savedVia: (plainSave.innerText || '').trim(),
-              persistedMode: persisted.nativeMtpMode ?? null,
+              persistedKey,
+              persistedMode: persisted[persistedKey] ?? null,
             };
             sessionBeforeStart = reread;
           }
@@ -10116,26 +10270,41 @@ async function main() {
               return !!btn;
             };
             await expandSection('Prefix Cache');
-            await expandSection('In-Memory Paged Cache');
-            const preLabelFor = (text) => [...(preDrawer?.querySelectorAll('label') || [])]
-              .find((label) => (label.innerText || '').includes(text));
-            const preInputFor = (text) => preLabelFor(text)?.querySelector('input[type="checkbox"]');
-            const pagedPre = preInputFor('In-Memory Paged Cache (RAM)');
-            const blockPre = preInputFor('Block Disk Cache (SSD / L2)');
+            // The Prefix Cache section is two choices, "SSD cache" and "RAM
+            // cache", each a checkbox under its data-vmlx-control hook
+            // (cacheControlPolicy.ts maps them onto the saved keys). The RAM
+            // choice is absent on DFlash2 / DSpark single-request lanes.
+            // SSD on + RAM off is the SSD-only lane.
+            const preCacheInput = (name) => preDrawer?.querySelector(
+              '[data-vmlx-control="' + name + '"] input[type="checkbox"]'
+            );
+            const ssdPre = () => preCacheInput('ssd-cache');
+            const ramPre = () => preCacheInput('ram-cache');
             const percentSetting = () => preDrawer?.querySelector(
               '[data-setting-label="SSD Cache Size (% of disk)"]'
             );
             const percentRange = () => percentSetting()?.querySelector(
               'input[type="range"]'
             );
-            const before = {
-              usePagedCache: !!pagedPre?.checked,
-              enableBlockDiskCache: !!blockPre?.checked,
-              pagedDisabled: !!pagedPre?.disabled,
-              blockDiskCacheMaxPercent: percentSetting()
-                ? Number(percentSetting().getAttribute('data-setting-value'))
-                : null,
+            const readPreCacheChoices = () => {
+              const ssd = ssdPre();
+              const ram = ramPre();
+              const ssdOn = !!ssd?.checked;
+              const ramOn = !!ram?.checked;
+              return {
+                ssdCache: { present: !!ssd, checked: ssdOn, disabled: !!ssd?.disabled },
+                ramCache: { present: !!ram, checked: ramOn, disabled: !!ram?.disabled },
+                tier: !ssd ? null : ssdOn ? (ramOn ? 'ram-ssd' : 'ssd') : ramOn ? 'ram' : 'off',
+                // Saved-key view of the same two choices.
+                usePagedCache: ssdOn && ramOn,
+                enableBlockDiskCache: ssdOn,
+                pagedDisabled: !!ram?.disabled,
+                blockDiskCacheMaxPercent: percentSetting()
+                  ? Number(percentSetting().getAttribute('data-setting-value'))
+                  : null,
+              };
             };
+            const before = readPreCacheChoices();
             const requestedImageBudget = ${JSON.stringify(imageTokenBudgetOverride)};
             if (requestedImageBudget != null) {
               const section = preDrawer?.querySelector('[data-vmlx-control="section-performance"]');
@@ -10153,15 +10322,21 @@ async function main() {
               input.dispatchEvent(new Event('change', { bubbles: true }));
               await new Promise((r) => setTimeout(r, 150));
             }
-            if (${JSON.stringify(forceSsdOnlyLane)} && blockPre && !blockPre.checked && !blockPre.disabled) {
-              blockPre.scrollIntoView({ block: 'center' });
-              blockPre.click();
-              await new Promise((r) => setTimeout(r, 150));
-            }
-            if (${JSON.stringify(forceSsdOnlyLane)} && pagedPre && pagedPre.checked && !pagedPre.disabled) {
-              pagedPre.scrollIntoView({ block: 'center' });
-              pagedPre.click();
-              await new Promise((r) => setTimeout(r, 150));
+            if (${JSON.stringify(forceSsdOnlyLane)}) {
+              // SSD first: turning SSD on keeps the RAM choice as it was, and
+              // turning RAM off afterwards leaves SSD on (the SSD-only tier).
+              const ssd = ssdPre();
+              if (ssd && !ssd.checked && !ssd.disabled) {
+                ssd.scrollIntoView({ block: 'center' });
+                ssd.click();
+                await new Promise((r) => setTimeout(r, 150));
+              }
+              const ram = ramPre();
+              if (ram && ram.checked && !ram.disabled) {
+                ram.scrollIntoView({ block: 'center' });
+                ram.click();
+                await new Promise((r) => setTimeout(r, 150));
+              }
             }
             const requestedPercent = ${JSON.stringify(blockDiskCacheMaxPercentOverride)};
             if (requestedPercent != null) {
@@ -10214,24 +10389,23 @@ async function main() {
             }
             ssdOnlyLaneSelection = {
               requested: true,
-              pagedControlFound: !!pagedPre,
-              blockDiskControlFound: !!blockPre,
+              ssdControlFound: before.ssdCache.present,
+              ramControlFound: before.ramCache.present,
               before,
-              after: {
-                usePagedCache: !!preInputFor('In-Memory Paged Cache (RAM)')?.checked,
-                enableBlockDiskCache: !!preInputFor('Block Disk Cache (SSD / L2)')?.checked,
-                pagedDisabled: !!preInputFor('In-Memory Paged Cache (RAM)')?.disabled,
-                blockDiskCacheMaxPercent: percentSetting()
-                  ? Number(percentSetting().getAttribute('data-setting-value'))
-                  : null,
-              },
+              after: readPreCacheChoices(),
               savedVia,
               saveCandidateCount: saveCandidates.length,
+              persistedPrefixCacheAfterSave: persistedAfterSave
+                ? persistedAfterSave.enablePrefixCache
+                : null,
               persistedUsePagedCacheAfterSave: persistedAfterSave
                 ? persistedAfterSave.usePagedCache
                 : null,
               persistedBlockDiskAfterSave: persistedAfterSave
                 ? persistedAfterSave.enableBlockDiskCache
+                : null,
+              persistedDiskCacheAfterSave: persistedAfterSave
+                ? persistedAfterSave.enableDiskCache
                 : null,
               persistedBlockDiskCacheMaxPercentAfterSave: persistedAfterSave
                 ? persistedAfterSave.blockDiskCacheMaxPercent
@@ -10562,7 +10736,7 @@ async function main() {
               )
             ) || null;
           const thinkingNoticeShown = () =>
-            /does not read a thinking toggle/i.test(chatSettingsDrawer?.innerText || '');
+            /does not (?:read|support) a thinking toggle/i.test(chatSettingsDrawer?.innerText || '');
           const thinkingControl = await waitFor(
             () => findThinkingButton() || (thinkingNoticeShown() ? 'notice' : null),
             'visible reasoning control (' + thinkingLabel + ' button or not-configurable notice)',
@@ -10847,7 +11021,7 @@ async function main() {
             // Notice families (LFM2.5, MiniMax) render the honesty notice
             // instead of mode buttons — record the shape so the reopen
             // validator can accept a legitimately absent mode control.
-            thinkingNotice: /does not read a thinking toggle/i.test(
+            thinkingNotice: /does not (?:read|support) a thinking toggle/i.test(
               reopenedDrawer?.innerText || '',
             ),
             builtinToolsEnabled: reopenedCheckboxValueFor('Enable Built-in Coding Tools'),
@@ -11973,9 +12147,9 @@ async function main() {
             });
             return !!clickable;
           };
+          // Prefix Cache holds both cache choices (SSD cache, RAM cache); the
+          // former In-Memory Paged Cache and Disk Cache sections no longer exist.
           await clickSection('Prefix Cache');
-          await clickSection('In-Memory Paged Cache');
-          await clickSection('Disk Cache');
           // MCP lives in its own collapsed section, so the first capture read
           // an unopened accordion and reported every MCP field absent. The
           // section's title is the i18n string 'Tool Integration (MCP)' — my
@@ -12039,37 +12213,72 @@ async function main() {
               valueAfter: mcpInput ? String(mcpInput.value || '') : null,
             };
           }
-          const labelFor = (text) => [...(drawer?.querySelectorAll('label') || [])]
-            .find((label) => (label.innerText || '').includes(text));
-          const inputFor = (text) => labelFor(text)?.querySelector('input[type="checkbox"]');
-          const promptDiskInput = inputFor('Enable Disk Cache');
-          const blockDiskInput = inputFor('Block Disk Cache (SSD / L2)');
-          const pagedInput = inputFor('In-Memory Paged Cache (RAM)');
-          const prefixInput = inputFor('Enable Prefix Cache')
-            || inputFor('DSV4 Native Composite Prefix Cache');
+          // The Prefix Cache section is two choices, "SSD cache" and "RAM
+          // cache", each a checkbox under its data-vmlx-control hook. The
+          // old "Enable Prefix Cache" / "In-Memory Paged Cache (RAM)" /
+          // "Block Disk Cache (SSD / L2)" / "Enable Disk Cache" controls are
+          // gone; cacheControlPolicy.ts (resolveSimpleCacheTier) maps the two
+          // choices onto those saved keys, and the saved-key view below is
+          // its inverse so the evidence validator can still compare the
+          // visible state with the persisted session config.
+          const cacheControl = (name) => drawer?.querySelector(
+            '[data-vmlx-control="' + name + '"]'
+          );
+          const cacheInput = (name) => cacheControl(name)?.querySelector('input[type="checkbox"]');
+          const ssdControl = cacheControl('ssd-cache');
+          const ramControl = cacheControl('ram-cache');
+          const ssdInput = cacheInput('ssd-cache');
+          const ramInput = cacheInput('ram-cache');
+          const ssdOn = !!ssdInput?.checked;
+          const ramOn = !!ramInput?.checked;
+          const bodyText = drawer?.innerText || '';
+          // openPangu / native GLM keep the SSD choice as the exact typed
+          // prompt store (enableDiskCache) and say so under the SSD checkbox;
+          // every other lane's SSD choice is the block store
+          // (enableBlockDiskCache). Both keys are off whenever SSD is off.
+          const exactTypedPromptDiskLane = ssdOn
+            && bodyText.includes('This model keeps its reusable prompts on SSD only');
           const pagedPolicy = (${visiblePagedCachePolicy.toString()})({
-            present: !!pagedInput,
-            checked: !!pagedInput?.checked,
-            disabled: !!pagedInput?.disabled,
-            policyVisible: [...drawer.querySelectorAll('*')].some((element) =>
-              isVisible(element)
-              && element.children.length === 0
-              && (element.textContent || '').includes(
-                'SSD-only cache policy: In-Memory Paged Cache and Media Preprocess RAM Cache are locked OFF for every model.'
-              )
-            ),
+            present: !!ramInput,
+            checked: ramOn,
+            disabled: !!ramInput?.disabled,
+            // The RAM choice is omitted only on the DFlash2 / DSpark
+            // single-request lanes, which keep just an SSD store. With no RAM
+            // checkbox, the rendered SSD checkbox in the same section is the
+            // evidence that the section is open and the lane has no RAM
+            // choice; a collapsed or missing section renders neither control
+            // and establishes nothing.
+            policyVisible: !!ssdInput && isVisible(ssdControl),
           });
+          const cacheTier = !ssdInput
+            ? null
+            : ssdOn ? (ramOn ? 'ram-ssd' : 'ssd') : ramOn ? 'ram' : 'off';
           const initialCacheControls = {
-            pagedControlPresent: !!pagedInput,
+            ssdCache: {
+              present: !!ssdInput,
+              checked: ssdOn,
+              disabled: !!ssdInput?.disabled,
+              state: ssdControl?.getAttribute('data-vmlx-state') || null,
+            },
+            ramCache: {
+              present: !!ramInput,
+              checked: ramOn,
+              disabled: !!ramInput?.disabled,
+              state: ramControl?.getAttribute('data-vmlx-state') || null,
+            },
+            tier: cacheTier,
+            exactTypedPromptDiskLane,
+            pagedControlPresent: !!ramInput,
             pagedPolicyEstablished: pagedPolicy.established,
             pagedPolicyLockedOff: pagedPolicy.lockedOff,
-            enablePrefixCache: !!prefixInput?.checked,
-            usePagedCache: pagedPolicy.usePagedCache,
-            enableDiskCache: !!promptDiskInput?.checked,
-            enableBlockDiskCache: !!blockDiskInput?.checked,
-            usePagedCacheDisabled: !!pagedInput?.disabled,
-            diskCachePresent: !!promptDiskInput,
-            blockDiskCachePresent: !!blockDiskInput,
+            // Saved-key view of the two visible choices.
+            enablePrefixCache: ssdOn || ramOn,
+            usePagedCache: ssdOn && ramOn,
+            enableDiskCache: ssdOn && exactTypedPromptDiskLane,
+            enableBlockDiskCache: ssdOn && !exactTypedPromptDiskLane,
+            usePagedCacheDisabled: !!ramInput?.disabled,
+            diskCachePresent: !!ssdInput,
+            blockDiskCachePresent: !!ssdInput,
             blockDiskCacheMaxPercent: (() => {
               const setting = drawer?.querySelector(
                 '[data-setting-label="SSD Cache Size (% of disk)"]'
@@ -12079,14 +12288,11 @@ async function main() {
                 : null;
             })(),
           };
-          const bodyText = drawer?.innerText || '';
           const labels = [
-            'Enable Prefix Cache',
-            'DSV4 Native Composite Prefix Cache',
-            'In-Memory Paged Cache (RAM)',
-            'Block Disk Cache (SSD / L2)',
-            'Enable Disk Cache',
-            'Stored Cache Quantization',
+            'SSD cache',
+            'SSD Cache Size (% of disk)',
+            'RAM cache',
+            'RAM Cache Size (% of RAM)',
           ]
             .filter((label) => bodyText.includes(label));
           const cacheExpectationMatches = !cacheExpectRegex || new RegExp(cacheExpectRegex, 'i').test(bodyText);
@@ -12094,14 +12300,11 @@ async function main() {
           // settled outside this page context against the engine's live
           // /health native_cache, which is only available after this drawer
           // read. See the pagedCache parity block below.
-          const verified = initialCacheControls.enablePrefixCache === true
-            && (
-              (initialCacheControls.enableBlockDiskCache === true
-                && initialCacheControls.blockDiskCachePresent === true)
-              || (initialCacheControls.enableDiskCache === true
-                && initialCacheControls.diskCachePresent === true)
-            )
-            && !!prefixInput
+          // Verified = the SSD choice exists and is on (a real SSD store, so
+          // prefix reuse is on too), the RAM choice is accounted for, and the
+          // optional wording expectation held.
+          const verified = !!ssdInput
+            && ssdOn === true
             && pagedPolicy.established
             && (!expectPagedCacheLocked || pagedPolicy.lockedOff)
             && cacheExpectationMatches;
@@ -12113,6 +12316,9 @@ async function main() {
             verified,
             runningSessionDrawer: true,
             controlScope: 'running-session-toolbar',
+            visibleCacheTier: initialCacheControls.tier,
+            visibleSsdCacheChecked: initialCacheControls.ssdCache.checked,
+            visibleRamCacheChecked: initialCacheControls.ramCache.checked,
             visibleBlockDiskChecked: initialCacheControls.enableBlockDiskCache,
             visiblePromptDiskChecked: initialCacheControls.enableDiskCache,
             cacheExpectRegex,
@@ -12131,14 +12337,12 @@ async function main() {
             // selected, and whether the blocked-fallback notice is up
             // (weights detected but the runtime compatibility gate not passed).
             nativeMtpControl: (() => {
-              const label = [...(drawer?.querySelectorAll('label') || [])]
-                .find((l) => /native mtp/i.test(l.innerText || ''));
-              const select = [...(drawer?.querySelectorAll('select') || [])]
-                .find((sel) => [...sel.options].some(
-                  (o) => /auto|deterministic|off/i.test(o.value || o.textContent || ''),
-                ) && /mtp/i.test((sel.closest('label,div')?.innerText || '')));
+              const select = drawer?.querySelector('select[data-vmlx-control="setting-nativeMtpMode"]');
+              const label = select?.closest('label') || [...(drawer?.querySelectorAll('label') || [])]
+                .find((l) => /native mtp|lilicorr/i.test(l.innerText || ''));
               return {
-                labelVisible: !!label,
+                labelVisible: !!label && isVisible(label),
+                adapter: /lilicorr/i.test(label?.innerText || '') ? 'nemotron_lilicorr' : null,
                 // \\s, not \s: this string is inside the outer evaluate()
                 // template literal, so a single backslash collapses and the
                 // page runs /s+/g — which replaces every letter "s" with a
@@ -12150,7 +12354,7 @@ async function main() {
                 selectedMode: select ? String(select.value || '') : null,
                 modeOptions: select ? [...select.options].map((o) => String(o.value)) : null,
                 blockedFallbackNoticeShown: /native mtp weights were detected/i.test(bodyText),
-                mentionedInDrawer: /native mtp/i.test(bodyText),
+                mentionedInDrawer: /native mtp|lilicorr/i.test(bodyText),
               };
             })(),
             // MCP had ZERO coverage in this harness — every MCP claim so far
@@ -12281,8 +12485,11 @@ async function main() {
         )
         ? 'verified'
         : 'partial',
-      source:
-        'chat:complete.responseId == health.scheduler.last_cache_execution.request_id',
+      source: (rendererResult.cacheRequestEvidence || []).some((row) =>
+        row.serverObservation?.correlation_source === 'chat_complete_response_id_to_simple_dflash2_last_request',
+      )
+        ? 'chat:complete.responseId == health.last_request.request_id'
+        : 'chat:complete.responseId == health.scheduler.last_cache_execution.request_id',
       turns: (rendererResult.cacheRequestEvidence || []).map((row) => ({
         turn: row.turn,
         proofRequestId: row.proofRequestId,
@@ -12371,6 +12578,7 @@ async function main() {
         serverCacheControls.initialCacheControls?.usePagedCache === true
       )
       const nativeCacheAfter = healthAfter?.native_cache || {}
+      const dflash2Cache = dflash2SessionCacheFromHealth(healthAfter)
       const promptDiskOnly = nativeCacheAfter.prompt_disk_l2_configured === true
         && nativeCacheAfter.block_disk_l2_configured !== true
       const diskLaneVerified = promptDiskOnly
@@ -12382,10 +12590,13 @@ async function main() {
           && nativeCacheAfter.block_disk_l2 !== true
         : rendererResult.effectiveSessionConfig?.enableBlockDiskCache === true
           && argv.includes('--enable-block-disk-cache')
-          && nativeCacheAfter.block_disk_l2 === true
+          && (dflash2Cache
+            ? hasDflash2SessionSsd(dflash2Cache)
+            : nativeCacheAfter.block_disk_l2 === true)
       serverCacheControls = {
         ...serverCacheControls,
         promptDiskOnly,
+        dflash2SessionSsd: hasDflash2SessionSsd(dflash2Cache),
         diskLaneVerified,
         pagedCacheExpected,
         pagedCacheExpectationSource: expectPagedCacheExplicit
@@ -12407,6 +12618,11 @@ async function main() {
       || ''
     const cacheHitTokens = (rendererResult.cacheRequestEvidence || [])
       .reduce((total, evidence) => {
+        const record = evidence?.serverObservation
+        if (evidence?.correlationStatus === 'verified'
+          && record?.correlation_source === 'chat_complete_response_id_to_simple_dflash2_last_request') {
+          return total + Number(record.cached_tokens || 0)
+        }
         const before = explicitCacheCounters(evidence?.before)
         const after = explicitCacheCounters(evidence?.after)
         return total + Math.max(0, after.hitTokens - before.hitTokens)

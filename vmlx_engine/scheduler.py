@@ -21,6 +21,7 @@ import os
 import random
 import re
 import time
+import types
 import traceback
 from collections import deque
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ from .prefix_cache import (
     _write_behind_ready,
     PAGED_CACHE_SCHEMA_VERSION,
     PrefixCacheManager,
+    _model_is_minimax_m3,
     build_block_cache_namespace,
     expected_cache_layer_count,
     compute_model_cache_key,
@@ -229,9 +231,9 @@ def _m3_vl_cached_prefix_covers_media_tokens(model: Any, request: Any) -> bool:
     config = getattr(model, "args", None) or getattr(model, "config", None)
     media_token_ids: set[int] = set()
     if getattr(request, "pixel_values", None) is not None:
-        media_token_ids.add(int(getattr(config, "image_token_index", 200025)))
+        media_token_ids.add(int(getattr(config, "image_token_index", getattr(config, "image_token_id", 200025))))
     if getattr(request, "pixel_values_videos", None) is not None:
-        media_token_ids.add(int(getattr(config, "video_token_index", 200026)))
+        media_token_ids.add(int(getattr(config, "video_token_index", getattr(config, "video_token_id", 200026))))
     if not media_token_ids:
         return False
 
@@ -359,11 +361,36 @@ def _align_attention_state_dict(
     if int(target) <= 0:
         return None
     state = state_dict.get("state")
+    cls_name = state_dict.get("class_name", "")
+    safe = int(target)
+    if isinstance(state, (tuple, list)) and len(state) == 4 and cls_name in ("Fp8KVCache", "RotatingFp8KVCache"):
+        k_u8, k_sc, v_u8, v_sc = state
+        if (
+            hasattr(k_u8, "shape")
+            and hasattr(v_u8, "shape")
+            and len(k_u8.shape) == 4
+            and len(v_u8.shape) == 4
+            and int(k_u8.shape[2]) == int(v_u8.shape[2])
+            and int(k_u8.shape[2]) >= safe
+        ):
+            new_meta = _rebuild_meta_state_after_truncation(
+                cls_name, state_dict.get("meta_state", ()), safe
+            )
+            if new_meta is None:
+                return None
+            out = dict(state_dict)
+            out["state"] = (
+                k_u8[:, :, :safe, :],
+                k_sc[:, :, :safe],
+                v_u8[:, :, :safe, :],
+                v_sc[:, :, :safe],
+            )
+            out["meta_state"] = new_meta
+            return out
+        return None
     if not (isinstance(state, tuple) and len(state) == 2):
         return None
     keys, values = state
-    cls_name = state_dict.get("class_name", "")
-    safe = int(target)
 
     if (
         hasattr(keys, "shape")
@@ -598,17 +625,29 @@ def _prompt_ssd_terminal_flush() -> bool:
 
 
 def _native_mtp_spec_stats_for(uid) -> Optional[dict]:
-    """The finished request's native-MTP record from the mlx_lm BatchGenerator patch (keyed by generator uid), as
+    """The finished request's native-MTP record from the text MTP lane (keyed by generator uid), as
     last_request.speculative. None when MTP did not run for this uid."""
     try:
-        from .patches.mlx_lm_mtp import batch_generator as _mtp_bg
         from .request_telemetry import mtp_spec_stats
+        from .text_mtp.lane_stats import last_record
     except Exception:
         return None
-    record = getattr(_mtp_bg, "_LAST_NATIVE_MTP", None)
+    record = last_record()
     if isinstance(record, dict) and str(record.get("request_id")) == str(uid):
         return mtp_spec_stats(record)
     return None
+
+
+def _text_lane_dspark_spec_stats_for(generator, uid) -> Optional[dict]:
+    """Consume completed native/text DSpark metadata as last_request.speculative.
+    None for generators without telemetry and requests that took the plain path."""
+    pop = getattr(generator, "pop_spec_stats", None)
+    if not callable(pop):
+        return None
+    try:
+        return pop(uid)
+    except Exception:  # noqa: BLE001 - telemetry must never fail a request
+        return None
 
 
 def _tag_sampling_params(sampler, params, seed=None) -> None:
@@ -848,6 +887,8 @@ class Scheduler:
 
         self._model_type_for_runtime = self._detect_model_type_for_runtime(model)
         self._uses_openpangu_cache = self._model_type_for_runtime == "openpangu_v2"
+        self._uses_ernie55_cache = self._model_type_for_runtime == "ernie5_5_moe"
+        self._uses_hy4_cache = self._model_type_for_runtime == "hy_v4_flash"
         self._uses_glm5_next_cache = (
             self._model_type_for_runtime in ("glm5_next", "glm5_next_text")
         )
@@ -874,6 +915,43 @@ class Scheduler:
                 logger.info(
                     "glm5_next exact typed prefix cache enabled: N-1 "
                     "snapshots round-trip KDA conv/recurrent and MLA/DSA state"
+                )
+        if self._uses_ernie55_cache:
+            # ERNIE 5.5 Flash uses native HCA (128-local + 128x compressed pool) + MLA/DSA
+            # caches (~8.7 KB/tok = ~8.7 GB at 1M context). Generic paged/block splitting
+            # cannot reconstruct path-dependent HCA pooling windows; use exact typed RAM/SSD
+            # prompt-cache persistence with detached CPU-copy saves (keeping Metal RAM flat).
+            if self.config.use_paged_cache or self.config.enable_block_disk_cache:
+                logger.warning(
+                    "ernie5_5_moe native HCA/MLA cache does not support generic "
+                    "paged/block reuse; disabling paged and block-disk while "
+                    "preserving exact typed memory/prompt-disk SSD reuse"
+                )
+            self.config.use_paged_cache = False
+            self.config.enable_block_disk_cache = False
+            self.config.use_memory_aware_cache = True
+            if self.config.enable_prefix_cache:
+                logger.info(
+                    "ernie5_5_moe exact typed prefix cache enabled: snapshots "
+                    "round-trip HCA rotating/pooling and MLA/DSA state to RAM and SSD"
+                )
+        if self._uses_hy4_cache:
+            # Hy4-flash uses native SWA (512-window) + DSA/IndexPool (4-token compressed groups)
+            # + Engram 2-token rolling history. Generic paged/block splitting cannot reconstruct
+            # path-dependent IndexPool/Engram boundaries; use exact typed RAM/SSD prompt-cache.
+            if self.config.use_paged_cache or self.config.enable_block_disk_cache:
+                logger.warning(
+                    "hy_v4_flash native SWA/DSA/Engram cache does not support generic "
+                    "paged/block reuse; disabling paged and block-disk while "
+                    "preserving exact typed memory/prompt-disk SSD reuse"
+                )
+            self.config.use_paged_cache = False
+            self.config.enable_block_disk_cache = False
+            self.config.use_memory_aware_cache = True
+            if self.config.enable_prefix_cache:
+                logger.info(
+                    "hy_v4_flash exact typed prefix cache enabled: snapshots "
+                    "round-trip SWA/DSA/IndexPool and Engram state to RAM and SSD"
                 )
         if self._uses_openpangu_cache:
             # OpenPanguV2LayerCache contains path-dependent convolution state in
@@ -910,6 +988,38 @@ class Scheduler:
         )
         self._is_hybrid = self._is_hybrid_model(model)
         self._uses_m3_msa_cache = self._model_uses_m3_msa_cache(model)
+        # MiniMax-M3 aligned-chunk prefix cache (models/minimax_m3/prefill_geometry.py): every M3 prompt prefill is
+        # cut at absolute multiples of the prefill step, at every turn cut (after the end of each non-assistant
+        # message: the previous request's store boundary is one) and at the store boundary, and every cache tier
+        # reuses only a prefix such a cold prefill also ends a chunk at, so a hit is bit-identical to a cold prefill
+        # and a tool loop reuses the whole previous prompt.
+        # VMLX_M3_ALIGNED_PREFIX=0 keeps the previous relative chunking + total-length block key;
+        # VMLX_M3_STRUCTURAL_CUTS=0 keeps the aligned chunks without turn cuts.
+        from .models.minimax_m3 import prefill_geometry as _m3_geometry
+
+        self._m3_aligned_prefix = bool(
+            self._uses_m3_msa_cache
+            and _model_is_minimax_m3(model)
+            and _m3_geometry.aligned_prefix_enabled()
+        )
+        self._m3_turn_markers = None
+        if self._m3_aligned_prefix and _m3_geometry.structural_cuts_enabled():
+            self._m3_turn_markers = _m3_geometry.turn_markers_from_tokenizer(
+                tokenizer
+            )
+            if self._m3_turn_markers is None:
+                logger.warning(
+                    "MiniMax-M3 turn cuts off: the tokenizer does not encode the M3 message markers "
+                    "(%r, %r, %r); prefix reuse stops at prefill-step boundaries",
+                    _m3_geometry.M3_EOS_TEXT,
+                    _m3_geometry.M3_BOS_TEXT,
+                    _m3_geometry.M3_ASSISTANT_ROLE_TEXT,
+                )
+            else:
+                logger.info(
+                    "MiniMax-M3 prefix cache: turn cuts on (%s)",
+                    self._m3_turn_markers.signature(),
+                )
         # Do not silently widen repetition-penalty history for families whose
         # chat templates contain EOS/turn-boundary sentinels in the prompt.
         # A 512-token lookback penalizes legitimate stop tokens on MiniMax/Ling
@@ -998,7 +1108,7 @@ class Scheduler:
         # BatchKVCache offsets are arrays and fail mx.arange during prefill.
         _single_batch_native_family = (
             self._model_type_for_runtime
-            in {"glm5_next", "glm5_next_text", "openpangu_v2", "zaya", "naive_n05_flash"}
+            in {"ernie5_5_moe", "hy_v4_flash", "glm5_next", "glm5_next_text", "openpangu_v2", "zaya", "naive_n05_flash"}
             or self._uses_zaya_cache
             or self._uses_m3_msa_cache
         )
@@ -1110,7 +1220,11 @@ class Scheduler:
         # truncation/reconstruction is implemented.
         self._mixed_attention_cache_model = False
         try:
-            self._mixed_attention_cache_model = self._model_has_mixed_attention(model)
+            self._mixed_attention_cache_model = (
+                False
+                if getattr(self, "_uses_hy4_cache", False)
+                else self._model_has_mixed_attention(model)
+            )
             if self._mixed_attention_cache_model:
                 logger.info(
                     "LLM mixed-attention model detected (e.g. Gemma 4 sliding+full). "
@@ -1385,14 +1499,19 @@ class Scheduler:
         _allow_mla_kvq = _mla_kvq_env in ("1", "true", "True", "yes", "on")
         _is_dsv4_composite = self._uses_dsv4_cache
         if (
-            (self._uses_openpangu_cache or self._uses_glm5_next_cache)
+            (
+                self._uses_openpangu_cache
+                or self._uses_glm5_next_cache
+                or self._uses_ernie55_cache
+                or self._uses_hy4_cache
+            )
             and self.config.kv_cache_quantization != "none"
         ):
             logger.info(
                 "%s native mixed cache detected — forcing generic KV cache "
-                "quantization off (was: %s). MLA latents and path-dependent conv "
-                "state must round-trip through the typed full-precision codec.",
-                "glm5_next" if self._uses_glm5_next_cache else "openPangu",
+                "quantization off (was: %s). MLA/HCA state must round-trip "
+                "through the typed native codec.",
+                "hy_v4_flash" if self._uses_hy4_cache else ("ernie5_5_moe" if self._uses_ernie55_cache else ("glm5_next" if self._uses_glm5_next_cache else "openPangu")),
                 self.config.kv_cache_quantization,
             )
             self.config.kv_cache_quantization = "none"
@@ -1444,6 +1563,16 @@ class Scheduler:
                 "KV cache auto mode: native TurboQuant owns stored attention KV; "
                 "generic q4/q8 prefix quantization is suppressed"
             )
+        elif self.config.kv_cache_quantization == "fp8":
+            from .cache.fp8_kv_cache import install_fp8_kv_cache_on_model
+
+            if install_fp8_kv_cache_on_model(self.model, force=True):
+                self._fp8_kv_active = True
+                self._kv_cache_mode = "fp8"
+                self._kv_cache_bits = 0
+                logger.info("KV cache quantization enabled: live native E4M3FN FP8 + Metal FP8 SDPA")
+            else:
+                self.config.kv_cache_quantization = "none"
         elif self.config.kv_cache_quantization != "none":
             if self.config.enable_prefix_cache:
                 bits = 4 if self.config.kv_cache_quantization == "q4" else 8
@@ -1744,6 +1873,11 @@ class Scheduler:
                             self._mixed_attention_cache_model
                         ),
                     )
+                    if getattr(self, "_m3_aligned_prefix", False):
+                        self.block_aware_cache.set_minimax_m3_prefill_step(
+                            self.config.prefill_step_size,
+                            turn_markers=getattr(self, "_m3_turn_markers", None),
+                        )
                 except Exception:
                     self._cleanup_failed_block_cache_initialization(
                         block_disk_store=block_disk_store,
@@ -1865,6 +1999,25 @@ class Scheduler:
                     scope_key,
                     self.model,
                 )
+                if getattr(self, "_m3_aligned_prefix", False):
+                    # Whole-prompt M3 entries are only interchangeable with a cold prefill of the same chunk step and
+                    # turn-cut rule (and entries written before aligned prefill are not): scope the directory by them.
+                    from .models.minimax_m3 import prefill_geometry as _m3_geometry
+
+                    _m3_markers = getattr(self, "_m3_turn_markers", None)
+                    if _m3_markers is None:
+                        scope_key += (
+                            f":m3_prefill={_m3_geometry.SCHEMA}"
+                            f":step={int(self.config.prefill_step_size or 0)}"
+                        )
+                    else:
+                        _m3_turns = _m3_markers.signature()
+                        scope_key += (
+                            f":m3_prefill={_m3_geometry.SCHEMA_TURNS}"
+                            f":step={int(self.config.prefill_step_size or 0)}"
+                            f":turns={_m3_turns['bos']}-{_m3_turns['eos']}-"
+                            + "_".join(str(t) for t in _m3_turns["assistant"])
+                        )
                 model_hash = hashlib.sha256(scope_key.encode()).hexdigest()[:12]
                 model_slug = os.path.basename(self.config.model_path.rstrip("/"))
                 cache_dir = os.path.join(base_dir, f"{model_slug}_{model_hash}")
@@ -1883,7 +2036,11 @@ class Scheduler:
                 # multi-hundred-GB metal::malloc.
                 expected_num_layers=int(n_layers) if n_layers else None,
                 required_cache_class=(
-                    "OpenPanguV2LayerCache"
+                    "ErnieLayerCache"
+                    if self._uses_ernie55_cache
+                    else "HyV4LayerCache"
+                    if self._uses_hy4_cache
+                    else "OpenPanguV2LayerCache"
                     if self._uses_openpangu_cache
                     else "MiniMaxM3SparseCache"
                     if self._uses_m3_msa_cache
@@ -1966,6 +2123,7 @@ class Scheduler:
             return type(cache_obj).__name__ in {
                 "RotatingKVCache",
                 "BatchRotatingKVCache",
+                "RotatingFp8KVCache",
             }
 
         candidates = []
@@ -2204,6 +2362,8 @@ class Scheduler:
             # silently forces paged cache and advertises an inapplicable async
             # SSM-rederive contract.
             if "OpenPanguV2LayerCache" in cache_types or cache_types & {
+                "ErnieLayerCache",
+                "HyV4LayerCache",
                 "Glm5KDACache",
                 "Glm5MLACache",
             }:
@@ -3298,6 +3458,10 @@ class Scheduler:
             return "bailing_hybrid"
         if "glm5_next" in joined:
             return "glm5_next"
+        if "ernie5_5" in joined:
+            return "ernie5_5_moe"
+        if "hy_v4_flash" in joined or "hyv4flash" in joined:
+            return "hy_v4_flash"
         return ""
 
     def _canonicalize_tags(self, text: str) -> str:
@@ -3743,6 +3907,319 @@ class Scheduler:
         self._stable_root_supported_for = (gen, supported)
         return supported
 
+    def _insert_accepts_prefix_cuts(self) -> bool:
+        """Does the ACTIVE generator's insert() take prefix_cuts? (SingleBatchGenerator and its subclasses.)"""
+        gen = self.batch_generator
+        cached = getattr(self, "_prefix_cuts_supported_for", None)
+        if cached is not None and cached[0] is gen:
+            return cached[1]
+        import inspect
+
+        try:
+            supported = "prefix_cuts" in inspect.signature(gen.insert).parameters
+        except (TypeError, ValueError):
+            supported = False
+        self._prefix_cuts_supported_for = (gen, supported)
+        return supported
+
+    def _dsv41_user_token_id(self) -> int:
+        """Token id of DeepSeek-V4.1's ``<｜User｜>`` (every user / tool-result turn opens with it), -1 if unknown."""
+        tid = getattr(self, "_dsv41_user_id", None)
+        if tid is None:
+            tid = -1
+            tok = getattr(self, "_actual_tokenizer", None) or self.tokenizer
+            for t in (tok, getattr(tok, "tokenizer", None), getattr(tok, "_tokenizer", None)):
+                try:
+                    v = t.convert_tokens_to_ids("<｜User｜>")
+                except Exception:  # noqa: BLE001 - stub / processor without the method
+                    continue
+                if isinstance(v, int) and v >= 0 and v != getattr(t, "unk_token_id", None):
+                    tid = v
+                    break
+            self._dsv41_user_id = tid
+        return tid
+
+    def _dsv41_prefix_cuts(self, request) -> list:
+        """Absolute prompt positions where a DeepSeek-V4.1 prefill keeps an extra exact snapshot.
+
+        A DeepseekV41Cache cannot be trimmed, so a stored prefix is reusable only at the exact position it was
+        captured at; the N-1 prompt boundary alone gives a later request nothing when it diverges earlier. Two cuts,
+        right after a ``<｜User｜>`` header, cover the common partial hits:
+
+        * the first one ends the system prompt and the tool list: a new conversation (or a request on its behalf)
+          with the same system prompt and tools restores them;
+        * the last one starts the final user / tool-result turn: an edited or regenerated last message restores
+          the whole conversation before it.
+
+        Only cuts inside the uncached part of the prompt and before its last token (the N-1 boundary is stored
+        anyway), and only cuts at most ``VMLX_DSV41_PREFIX_CUT_MAX_TAIL`` (512) tokens before the end of the prompt:
+        a cut ends a prefill segment, whose suffix pruning computes the late layers' last ~2.4k rows before the cut
+        again; measured on JANG_2K (M5 Ultra) a cut after a 3k-token system prompt in a 32k-token cold prompt cost
+        5.5 % of the cold prefill (1607 -> 1518 pp/s), while a cut within the last 512 tokens overlaps the rows the
+        final segment computes anyway. In an agent's first turn (system + tools, short task) the first cut is that
+        close; a prompt with a long first message is not cut there (its N-1 entry still is stored). A snapshot costs
+        ~5 MB + ~0.9 KB per token. ``VMLX_DSV41_PREFIX_CUTS=0`` disables the cuts."""
+        if os.environ.get("VMLX_DSV41_PREFIX_CUTS", "1").strip().lower() in ("0", "false", "off", "no"):
+            return []
+        user_id = self._dsv41_user_token_id()
+        prompt = list(getattr(request, "prompt_token_ids", None) or [])
+        if user_id < 0 or len(prompt) < 3:
+            return []
+        heads = [i + 1 for i, t in enumerate(prompt) if t == user_id]
+        if not heads:
+            return []
+        cached = int(getattr(request, "cached_tokens", 0) or 0)
+        try:
+            max_tail = max(0, int(os.environ.get("VMLX_DSV41_PREFIX_CUT_MAX_TAIL", "512")))
+        except ValueError:
+            max_tail = 512
+        end = len(prompt) - 1
+        return sorted({c for c in (heads[0], heads[-1]) if cached < c < end and end - c <= max_tail})
+
+    def _terminal_wait_ssd_generation_end_enabled(self) -> bool:
+        """Default per-tool-call terminal-wait SSD generation-end cache for
+        append-only KVCache/Fp8KVCache text models (VMLX_TERMINAL_WAIT_SSD_CACHE=1)."""
+        if os.environ.get("VMLX_TERMINAL_WAIT_SSD_CACHE", "1").strip().lower() in (
+            "0",
+            "false",
+            "off",
+            "no",
+        ):
+            return False
+        return bool(
+            self.block_aware_cache is not None
+            and getattr(self.config, "enable_block_disk_cache", False)
+            and not getattr(self, "_is_hybrid", False)
+            and not getattr(self, "_mixed_attention_cache_model", False)
+            and not getattr(self, "_uses_zaya_cache", False)
+            and int(getattr(self, "_kv_cache_bits", 0) or 0) <= 0
+        )
+
+    def _dsv41_generation_end_entry(self, request, response):
+        """(key tokens, live cache) of a finished DeepSeek-V4.1, MiniMax-M3, or standard KVCache/Fp8KVCache request:
+        the cache as decode left it, keyed by the prompt + generated tokens it holds.
+
+        The next request of a tool loop renders this turn back (reasoning included: a tools render keeps it) plus
+        the tool result; when the rendered turn is token-identical to what was generated, a hit on this entry
+        prefills only the tool result instead of the whole turn again. Every layer must sit at one position ``pos``
+        with ``prompt < pos <= prompt + output``. ``VMLX_DSV41_GENERATION_END_CACHE=0`` or
+        ``VMLX_TERMINAL_WAIT_SSD_CACHE=0`` disables."""
+        if os.environ.get("VMLX_DSV41_GENERATION_END_CACHE", "1").strip().lower() in ("0", "false", "off", "no"):
+            return None
+        try:
+            raw = response.prompt_cache() if callable(response.prompt_cache) else response.prompt_cache
+        except Exception:  # noqa: BLE001
+            return None
+        kinds = {type(c).__name__ for c in raw or ()}
+        is_dsv41_or_m3 = kinds == {"DeepseekV41Cache"} or (
+            "MiniMaxM3SparseCache" in kinds and kinds <= {"MiniMaxM3SparseCache", "KVCache"}
+        )
+        is_plain_kv_ssd = (
+            bool(kinds)
+            and kinds <= {"KVCache", "Fp8KVCache"}
+            and self._terminal_wait_ssd_generation_end_enabled()
+        )
+        if not is_dsv41_or_m3 and not is_plain_kv_ssd:
+            return None
+        offsets = {int(getattr(c, "offset", -1)) for c in raw}
+        prompt = list(getattr(request, "prompt_token_ids", None) or [])
+        seq = prompt + list(getattr(request, "output_token_ids", None) or [])
+        if len(offsets) != 1:
+            return None
+        pos = offsets.pop()
+        if not (len(prompt) < pos <= len(seq)):
+            return None
+        if is_plain_kv_ssd:
+            # Build non-mutating slice views so prompt-boundary trim() below
+            # does not shrink the generation-end cache's offset before publish.
+            from copy import deepcopy
+            from mlx_lm.models.cache import KVCache
+
+            views = []
+            for c in raw:
+                keys = getattr(c, "keys", None)
+                values = getattr(c, "values", None)
+                if keys is None or values is None or int(keys.shape[2]) < pos:
+                    return None
+                if type(c) is KVCache:
+                    v = KVCache()
+                else:
+                    v = deepcopy(c)
+                v.keys = keys[..., :pos, :]
+                v.values = values[..., :pos, :]
+                v.offset = pos
+                views.append(v)
+            return (seq[:pos], views)
+        return (seq[:pos], raw)
+
+    def _m3_generation_end_enabled(self, request) -> bool:
+        """A finished MiniMax-M3 request stores its reply (models/minimax_m3/prefill_geometry.py)."""
+        if not getattr(self, "_m3_aligned_prefix", False):
+            return False
+        from .models.minimax_m3 import prefill_geometry
+
+        return prefill_geometry.generation_end_enabled()
+
+    def _stores_reply(self, request, finish_reason) -> bool:
+        """The live cache holds the reply (prompt + generated rows), and the next turn renders it back. A reply that hit
+        its token limit is in history the same as one that finished."""
+        if finish_reason not in ("stop", "length"):
+            return False
+        return bool(
+            getattr(self, "_uses_dsv41_cache", False)
+            or self._m3_generation_end_enabled(request)
+            or self._terminal_wait_ssd_generation_end_enabled()
+        )
+
+    def _salvage_stopped_request(self, uid, request_id: str, request) -> bool:
+        """Keep a stopped MiniMax-M3 or DeepSeek-V4.1 request's work, so the next turn does not prefill it again: its
+        prompt rows, and its partial reply when the panel keeps that text in history.
+
+        These generators hold the cache themselves (no snapshot to take through ``take_prompt_snapshots``, which is why
+        a stop used to store nothing for them). A request that stopped before its prefill finished keeps nothing."""
+        finder = getattr(self.batch_generator, "_find", None)
+        live = finder(uid) if callable(finder) else None
+        raw = getattr(live, "cache", None)
+        if not raw:
+            return False
+        prompt = list(request.prompt_token_ids)
+        if getattr(self, "_m3_aligned_prefix", False):
+            from .models.minimax_m3.prefill_geometry import cache_offset
+
+            boundary = self._m3_prefill_boundary(request) or 0
+            offset = cache_offset(raw)
+            if not boundary or offset is None or offset < boundary:
+                return False
+            snapshot = self._m3_live_prompt_views(request, raw, boundary)
+            rows = boundary
+            reply_allowed = self._m3_generation_end_enabled(request)
+        else:
+            snapshot = getattr(live, "prompt_cache_snapshot", None)
+            offsets = {int(getattr(c, "offset", -1)) for c in snapshot or ()}
+            if len(offsets) != 1 or not (0 < next(iter(offsets)) < len(prompt)):
+                return False
+            rows = next(iter(offsets))
+            reply_allowed = True
+        if snapshot is None:
+            return False
+        key_tokens = prompt[:rows]
+        if self.block_aware_cache is not None:
+            self._store_aborted_prompt_snapshot(request_id, request, snapshot, key_tokens)
+        elif self.memory_aware_cache is not None:
+            _call_with_optional_cache_extra(
+                self.memory_aware_cache.store, key_tokens, snapshot,
+                cache_type=self._pick_cache_type_for_request(request),
+                cache_extra_keys=getattr(request, "_cache_extra_keys", None),
+            )
+        else:
+            return False
+        logger.info("Request %s: stopped request kept its %d prompt rows", request_id, rows)
+        if reply_allowed:
+            live_rows = raw
+            if getattr(self, "_m3_aligned_prefix", False):
+                # DSpark commits in bursts, so a stop can leave rows past the emitted tokens. M3's lanes are append-only:
+                # keep exactly the emitted rows. V4.1's cache cannot be cut, so its entry check below drops such a reply.
+                emitted = len(prompt) + len(getattr(request, "output_token_ids", None) or [])
+                if offset > emitted:
+                    live_rows = self._m3_live_prompt_views(request, raw, emitted)
+            if live_rows is not None:
+                request._dsv41_generation_end = self._dsv41_generation_end_entry(
+                    request, types.SimpleNamespace(prompt_cache=live_rows)
+                )
+                self._store_dsv41_cut_checkpoints(request, request_id)
+        return True
+
+    def _store_dsv41_cut_checkpoints(self, request, request_id: str, store_kwargs: Optional[dict] = None) -> int:
+        """Store a finished DeepSeek-V4.1 request's prefix-cut snapshots in the active prefix tier.
+
+        Each snapshot holds exactly ``pos`` tokens (checked: every layer's offset) and is keyed by
+        ``prompt[:pos]``, the same tokens-held == key-length contract as the N-1 entry, so a hit continues the
+        prefill at ``pos``. The first cut (end of system prompt + tools) is stored as a "system" entry, the last
+        one as "user", which the tiers' type-priority eviction keeps ahead of plain assistant turns."""
+        cps = getattr(request, "_dsv41_cut_checkpoints", None) or []
+        gen_end = getattr(request, "_dsv41_generation_end", None)
+        request._dsv41_cut_checkpoints = None
+        request._dsv41_generation_end = None
+        if (not cps and gen_end is None) or not self.config.enable_prefix_cache or getattr(
+            request, "_bypass_prefix_cache", False
+        ):
+            return 0
+        prompt = list(getattr(request, "prompt_token_ids", None) or [])
+        extra = getattr(request, "_cache_extra_keys", None)
+        first = min((int(p) for p, _ in cps), default=-1)
+        entries = []
+        for pos, snap in cps:
+            pos = int(pos)
+            if snap and 0 < pos < len(prompt) - 1:
+                entries.append((prompt[:pos], snap, "system" if pos == first and len(cps) > 1 else "user"))
+        if gen_end is not None:
+            entries.append((list(gen_end[0]), gen_end[1], "assistant"))
+        stored = []
+        for key, snap, cache_type in entries:
+            pos = len(key)
+            offsets = {int(getattr(c, "offset", -1)) for c in snap}
+            if offsets != {pos}:
+                logger.warning(
+                    "Extra prefix entry for %s not stored: cache at offsets %s, not its %d-token key",
+                    request_id, sorted(offsets), pos,
+                )
+                continue
+            try:
+                if self.block_aware_cache is not None:
+                    kwargs = dict(store_kwargs or {})
+                    kwargs["cache_type"] = cache_type
+                    if extra:
+                        kwargs["cache_extra_keys"] = dict(extra)
+                    if getattr(self, "_m3_aligned_prefix", False):
+                        kwargs["minimax_m3_boundary"] = pos
+                        kwargs["minimax_m3_generation_end"] = True
+                    cid = f"{request_id}:dsv41-{cache_type}-{pos}"
+                    stored_bt = None
+                    try:
+                        stored_bt = self.block_aware_cache.store_cache(cid, key, self._extract_cache_states(snap), **kwargs)
+                    finally:
+                        paged_entry = self.block_aware_cache._request_tables.pop(cid, None)
+                        for _d in self.block_aware_cache._entries_by_type.values():
+                            _d.pop(cid, None)
+                        self.block_aware_cache._hit_credits.pop(cid, None)
+                        bt = getattr(paged_entry, "block_table", None) if paged_entry is not None else stored_bt
+                        if bt is not None:
+                            self.block_aware_cache.paged_cache.release_request_refs(bt)
+                        self.block_aware_cache.paged_cache.detach_request(cid)
+                        if (
+                            bool(getattr(self.block_aware_cache.paged_cache, "disk_only", False))
+                            and getattr(self.block_aware_cache, "_write_behind_entries", None)
+                        ):
+                            try:
+                                self.block_aware_cache.settle_write_behind(wait=True)
+                            except Exception:
+                                pass
+                elif self.memory_aware_cache is not None:
+                    # The RAM tier evicts every "assistant" entry before any "user" one. A reply belongs to its chat, so
+                    # it is stored next to that chat's prompt and the oldest chat goes first.
+                    ram_type = "user" if cache_type == "assistant" else cache_type
+                    if not _call_with_optional_cache_extra(
+                        self.memory_aware_cache.store, key, snap, cache_type=ram_type, cache_extra_keys=extra,
+                    ):
+                        continue
+                else:
+                    continue
+                stored.append(f"{cache_type}:{pos}")
+                if cache_type == "assistant":
+                    # The next request's lookup logs where its prompt leaves this generation-end key
+                    # (_log_dsv4_extended_match_divergence): a re-rendered turn that drifts from the generated
+                    # tokens shows up as the exact first differing token instead of a silent shorter hit.
+                    self._dsv4_last_extended_key_tokens = list(key)
+            except Exception as exc:  # noqa: BLE001 - an optional extra entry
+                logger.warning("Extra prefix entry %d for %s not stored: %s", pos, request_id, exc)
+        if stored:
+            logger.info(
+                "Extra prefix entries stored for %s: %s (prompt %d tokens, %s)",
+                request_id, ", ".join(stored), len(prompt),
+                "block" if self.block_aware_cache is not None else "memory-aware",
+            )
+        return len(stored)
+
     def _openpangu_stable_root_len(self, prompt_ids) -> int:
         """Tokens in openPangu's system turn: everything through the first <|message_end|>.
 
@@ -3952,10 +4429,39 @@ class Scheduler:
             logger.debug(f"Native MTP generator detection failed: {_mtp_gen_err}")
 
         if (
+            getattr(self.model, "_vmlx_dspark_runtime", None) is not None
+            and int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1
+        ):
+            # A text-lane DSpark target (MiniMax-M3 / M3.1) whose bundle ships its drafter (dspark/runtime.py,
+            # attached at load; VMLX_DSPARK=0 keeps plain decoding): DSpark rounds on the engine cache for eligible
+            # requests, the inherited SingleBatchGenerator path for every other request.
+            try:
+                from .utils.dspark_text_generator import DSparkTextGenerator
+                logger.info("DSpark drafter attached — using DSparkTextGenerator (speculative decode, Adaptive width)")
+                return DSparkTextGenerator(
+                    model=self.model,
+                    max_tokens=sampling_params.max_tokens,
+                    stop_tokens=stop_tokens,
+                    sampler=sampler,
+                    logits_processors=None,
+                    prefill_batch_size=1,
+                    completion_batch_size=1,
+                    prefill_step_size=self.config.prefill_step_size,
+                    prompt_snapshot_max_bytes=_prompt_snapshot_max_bytes,
+                    mixed_swa_boundary_capture=self._mixed_swa_inline_capture_wanted(),
+                    mixed_swa_capture_block_size=int(
+                        getattr(self.block_aware_cache, "block_size", 64) or 64
+                    ),
+                )
+            except Exception as _dspark_text_err:
+                logger.warning("DSpark text generator init failed (%s); AR SingleBatchGenerator", _dspark_text_err)
+
+        if (
             getattr(self.model, "_dspark", None) is not None
             and int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1
         ):
-            # V4.1 DSpark draft attached (default-on; VMLX_DSV41_DSPARK=0 to disable): speculative decode with
+            # V4.1 DSpark draft attached at load (default-on; --dspark off leaves it unattached, so this lane is
+            # skipped and the plain SingleBatchGenerator below serves AR): speculative decode with
             # DSparkRunner.prefill(session=<engine cache>) + decode_stream. Subclasses SingleBatchGenerator (same
             # ctor), so it only engages when a draft is present; the default AR path is never affected.
             try:
@@ -5066,6 +5572,9 @@ class Scheduler:
             if cls_name == "TurboQuantKVCache":
                 flags.add("turboquant_kv")
                 return
+            if cls_name in ("Fp8KVCache", "RotatingFp8KVCache", "BatchFp8KVCache"):
+                flags.add("fp8_kv")
+                return
             if self._is_dsv4_cache_object(obj):
                 local = getattr(obj, "local", None)
                 if type(local).__name__ == "QuantizedKVCache":
@@ -5094,6 +5603,7 @@ class Scheduler:
             return next(iter(flags))
         order = (
             "turboquant_kv",
+            "fp8_kv",
             "quantized_kv",
             "dsv4_quantized_local",
             "dsv4_composite",
@@ -5120,6 +5630,9 @@ class Scheduler:
                 return
 
             cls_name = type(obj).__name__
+            if cls_name in ("Fp8KVCache", "RotatingFp8KVCache", "BatchFp8KVCache"):
+                bits_seen.append(8)
+                return
             if cls_name == "QuantizedKVCache":
                 raw_bits = getattr(obj, "bits", None) or getattr(
                     self,
@@ -5927,6 +6440,16 @@ class Scheduler:
                     return None
                 truncated.append(new_cache)
                 continue
+            if cls_name in ("Fp8KVCache", "RotatingFp8KVCache"):
+                avail = int(getattr(layer_cache, "stored_len", layer_cache.offset))
+                safe_target = logical_truncate_target(layer_cache, target_len, avail)
+                if safe_target <= 0:
+                    return None
+                cloned = layer_cache.clone_sliced(safe_target)
+                if cloned is None:
+                    return None
+                truncated.append(cloned)
+                continue
             if cls_name == "TurboQuantKVCache":
                 # Preserve the native TQ identity and exact codec policy across
                 # the N-1 prompt-boundary copy. The generic positional branch
@@ -6558,9 +7081,241 @@ class Scheduler:
         return not (
             getattr(self, "_mixed_attention_cache_model", False)
             or getattr(self, "_uses_openpangu_cache", False)
+            or getattr(self, "_uses_ernie55_cache", False)
             or getattr(self, "_uses_glm5_next_cache", False)
             or _GEN_PROMPT_STRIP_DISABLED
         )
+
+    def _m3_snapshot_from_marker(self, request: Request, snapshot: Any) -> Any:
+        """Resolve a MiniMax-M3 boundary marker into prompt-boundary cache views (no copy) and flag the request for
+        the bounded streamed store; any other snapshot is returned unchanged."""
+        from .models.minimax_m3.prompt_boundary import M3PromptBoundary
+
+        if not isinstance(snapshot, M3PromptBoundary):
+            return snapshot
+        views = snapshot.views()
+        if views is None:
+            logger.warning(
+                "Request %s: MiniMax-M3 prompt boundary (%d rows) no longer held by the live cache; not storing it",
+                request.request_id,
+                snapshot.rows,
+            )
+            return None
+        request._m3_zero_copy_store = True
+        logger.info(
+            "Request %s: MiniMax-M3 prompt boundary taken from the live cache (%d rows, %.1f MB, no copy)",
+            request.request_id,
+            snapshot.rows,
+            snapshot.nbytes() / 1e6,
+        )
+        return views
+
+    def _m3_live_prompt_views(self, request: Request, raw_cache: Any, rows: int) -> Optional[List[Any]]:
+        """Views of the first ``rows`` rows of a live MiniMax-M3 cache (append-only lanes: the prompt's rows), or None
+        (zero-copy off, not an M3 cache list, lanes out of step)."""
+        from .models.minimax_m3 import prompt_boundary
+
+        if not prompt_boundary.zero_copy_enabled() or rows <= 0:
+            return None
+        marker = prompt_boundary.capture(list(raw_cache or []))
+        views = marker.views(rows) if marker is not None and marker.rows >= rows else None
+        if views is not None:
+            request._m3_zero_copy_store = True
+        return views
+
+    @staticmethod
+    def _m3_rows(cache: Any) -> int:
+        from .models.minimax_m3.prefill_geometry import cache_offset
+
+        try:
+            return int(cache_offset(cache) or 0)
+        except Exception:
+            return 0
+
+    def _m3_copy_fits(self, request: Request, cache: Any, rows: int, tier: str) -> bool:
+        """Whether a whole-entry copy of ``rows`` rows of a zero-copy MiniMax-M3 store fits in the free Metal working
+        set (the RAM / prompt-SSD tiers copy the prompt; the block SSD tier streams it and needs no room)."""
+        if not getattr(request, "_m3_zero_copy_store", False):
+            return True
+        from .models.minimax_m3.prompt_boundary import M3PromptBoundary
+        from .utils.memory_limits import (
+            get_effective_metal_working_set_bytes,
+            get_metal_ws_guard_threshold,
+        )
+
+        try:
+            import mlx.core as _mx
+
+            need = M3PromptBoundary(list(cache or []), rows).nbytes(rows)
+            active, maximum = get_effective_metal_working_set_bytes(_mx)
+        except Exception:
+            return True
+        if maximum <= 0:
+            return True
+        headroom = max(0, int(maximum * get_metal_ws_guard_threshold() / 100) - int(active))
+        if need <= headroom:
+            return True
+        logger.warning(
+            "Request %s: MiniMax-M3 %s store skipped: its copy (%.1f MB) exceeds the free Metal working set "
+            "(%.1f MB); the SSD block tier streams the prompt without a copy",
+            request.request_id,
+            tier,
+            need / 1e6,
+            headroom / 1e6,
+        )
+        return False
+
+    def _m3_prefill_boundary(self, request: Request) -> Optional[int]:
+        """The MiniMax-M3 store boundary of this request: the prefix-cache lookup key (the prompt with the
+        generation-prompt suffix stripped exactly as ``add_request`` strips it) minus its final token, which a hit
+        re-feeds. The cold prefill is cut here, so an exact-geometry hit continues from it bit for bit."""
+        tokens = list(getattr(request, "prompt_token_ids", None) or [])
+        gpl = int(getattr(request, "_gen_prompt_len", 0) or 0)
+        if self._generation_prompt_strip_active() and 0 < gpl < len(tokens):
+            tokens = tokens[:-gpl]
+        boundary = len(tokens) - 1
+        return boundary if boundary > 0 else None
+
+    def _m3_turn_cuts(self, request: Request) -> List[int]:
+        """The turn cuts of this request's prompt at or below its store boundary (prefill_geometry.turn_cuts); none
+        for a media request (atomic prefill) or without turn markers. Computed once per prompt."""
+        from .models.minimax_m3 import prefill_geometry
+
+        markers = getattr(self, "_m3_turn_markers", None)
+        boundary = self._m3_prefill_boundary(request)
+        tokens = getattr(request, "prompt_token_ids", None) or []
+        if (
+            markers is None
+            or not boundary
+            or prefill_geometry.is_media_request(getattr(request, "_cache_extra_keys", None))
+        ):
+            return []
+        key = (id(markers), id(tokens), len(tokens), int(boundary))
+        cached = getattr(request, "_m3_turn_cuts_memo", None)
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+        cuts = prefill_geometry.turn_cuts(tokens, markers, boundary)
+        try:
+            request._m3_turn_cuts_memo = (key, tuple(cuts))
+        except Exception:
+            pass
+        return cuts
+
+    def _m3_prefill_plan(self, request: Request) -> Dict[str, Any]:
+        from .models.minimax_m3.prefill_geometry import is_media_request
+
+        plan = {
+            "boundary": self._m3_prefill_boundary(request),
+            "atomic": is_media_request(getattr(request, "_cache_extra_keys", None)),
+        }
+        if getattr(self, "_m3_turn_markers", None) is not None:
+            plan["cuts"] = self._m3_turn_cuts(request)
+        return plan
+
+    def _insert_accepts_m3_prefill_plans(self) -> bool:
+        gen = self.batch_generator
+        cached = getattr(self, "_m3_prefill_plans_supported_for", None)
+        if cached is not None and cached[0] is gen:
+            return cached[1]
+        import inspect
+
+        try:
+            supported = "m3_prefill_plans" in inspect.signature(gen.insert).parameters
+        except (TypeError, ValueError):
+            supported = False
+        self._m3_prefill_plans_supported_for = (gen, supported)
+        return supported
+
+    def _m3_align_restored_prefix(
+        self, request: Request, cache: Any
+    ) -> Tuple[Optional[Any], Optional[str]]:
+        """Cut a restored MiniMax-M3 prefix to what a cold prefill of this request also computes (aligned mode).
+
+        Every cache tier lands here (paged/block-disk, memory, legacy prefix, prompt disk). The restored rows are
+        reusable up to the last chunk boundary or turn cut of this request at or below them (turn cuts are a function
+        of the tokens before them, so any producer with the same tokens cut there too), and up to this request's own
+        store boundary when they were produced with that same boundary (block tiers: the geometry key guarantees it;
+        whole-entry memory / prompt-disk tiers: an untruncated entry of exactly that many rows; the legacy tier also
+        stores role-segment prefixes, so never). Returns (cache to use or None for a full prefill, fallback reason or
+        None)."""
+        from .models.minimax_m3 import prefill_geometry
+
+        cached = max(0, int(getattr(request, "cached_tokens", 0) or 0))
+        offset = prefill_geometry.cache_offset(cache)
+        boundary = self._m3_prefill_boundary(request) or 0
+        step = max(1, int(self.config.prefill_step_size or 1))
+        detail = str(getattr(request, "_cache_detail", "") or "")
+        paged = getattr(request, "block_table", None) is not None
+        whole_entry_exact = detail.split("+")[0] in {"memory", "disk"}
+        media = prefill_geometry.is_media_request(getattr(request, "_cache_extra_keys", None))
+        media_covered = (
+            media
+            and offset is not None
+            and prefill_geometry.media_rows_covered(
+                getattr(request, "prompt_token_ids", None) or [], min(cached, offset)
+            )
+        )
+        # Lanes that disagree (layers at different offsets, an index lane out of step) prove nothing: full prefill.
+        reuse = 0 if offset is None else prefill_geometry.media_reuse(
+            getattr(request, "prompt_token_ids", None) or [], min(cached, offset), boundary
+        ) if prefill_geometry.has_per_image_keys(getattr(request, "_cache_extra_keys", None)) else prefill_geometry.reuse_limit(
+            min(cached, offset),
+            boundary,
+            step,
+            exact_geometry=(paged or whole_entry_exact) and offset == cached,
+            atomic=media and not media_covered,
+            cuts=[
+                *self._m3_turn_cuts(request),
+                *(
+                    [min(cached, offset)]
+                    if offset is not None
+                    and (media_covered or prefill_geometry.inside_assistant_turn(
+                        getattr(request, "prompt_token_ids", None) or [],
+                        getattr(self, "_m3_turn_markers", None),
+                        min(cached, offset),
+                    ))
+                    else []
+                ),
+            ],
+        )
+        if offset is not None and reuse == cached == offset:
+            return cache, None
+        trimmed = (
+            prefill_geometry.truncated_cache(cache, reuse) if reuse > 0 else None
+        )
+        if getattr(self, "_m3_turn_markers", None) is None:
+            rule = "chunk-only cuts"
+        elif reuse == boundary:
+            rule = "own boundary"
+        elif reuse and reuse % step == 0:
+            rule = "chunk boundary"
+        else:
+            rule = "turn cut" if reuse else "no cut"
+        logger.info(
+            "Request %s: MiniMax-M3 aligned prefix: restored %s rows (cache offset %s, %s), reuse %d "
+            "(chunk %d, boundary %d, %s)%s",
+            request.request_id,
+            cached,
+            offset,
+            detail or "cache",
+            reuse if trimmed is not None else 0,
+            step,
+            boundary,
+            rule,
+            "" if trimmed is not None else "; full prefill",
+        )
+        if trimmed is None:
+            self._release_unusable_paged_hit(request)
+            request.prompt_cache = None
+            request.cached_tokens = 0
+            request.remaining_tokens = request.prompt_token_ids
+            return None, "minimax_m3_no_aligned_prefix"
+        if paged:
+            self._accept_paged_hit_credit(request, reuse)
+        request.prompt_cache = trimmed
+        request.cached_tokens = reuse
+        request.remaining_tokens = list(request.prompt_token_ids[reuse:])
+        return trimmed, None
 
     def add_request(self, request: Request) -> None:
         """
@@ -6975,6 +7730,20 @@ class Scheduler:
                 _fetch_tokens,
                 cache_extra_keys=_cache_extra_keys,
             )
+            if not cache:
+                # This tier compares a stored entry's whole key: a turn that added an image looks its earlier turns up
+                # under the key those turns had.
+                from .cache_key import per_item_key_fallbacks
+
+                for _earlier_keys in per_item_key_fallbacks(_cache_extra_keys):
+                    cache, remaining = _call_with_optional_cache_extra(
+                        self.memory_aware_cache.fetch,
+                        _fetch_tokens,
+                        cache_extra_keys=_earlier_keys,
+                    )
+                    if cache:
+                        break
+            _memory_fetch_kind = getattr(self.memory_aware_cache, "last_fetch_kind", None)
             remaining, cached_tokens = self._prefix_hit_tail_and_cached_tokens(
                 fetch_tokens=_fetch_tokens,
                 remaining=remaining or [],
@@ -7000,18 +7769,30 @@ class Scheduler:
                     request.prompt_cache = cache
                     request.cached_tokens = cached_tokens
                     request.remaining_tokens = remaining
-                    request._cache_detail = "memory"
+                    # A partial entry (cut at the common prefix with a stored key that then differs) is not the
+                    # producer's whole entry: say so, so geometry rules (MiniMax-M3 aligned reuse) never treat its
+                    # rows as an exact-boundary entry.
+                    request._cache_detail = (
+                        "memory-partial"
+                        if _memory_fetch_kind == "partial"
+                        else "memory"
+                    )
                     logger.info(
                         f"Request {request.request_id}: cache hit, "
                         f"{request.cached_tokens} tokens cached, "
                         f"{len(remaining)} remaining to process"
                     )
+                    if getattr(self, "_uses_dsv41_cache", False):
+                        request._cache_matched_tokens = int(request.cached_tokens or 0)
+                        self._log_dsv4_extended_match_divergence(request)
             else:
                 request.remaining_tokens = request.prompt_token_ids
                 logger.info(
                     f"Request {request.request_id}: cache miss, "
                     f"processing all {len(request.prompt_token_ids)} tokens"
                 )
+                if getattr(self, "_uses_dsv41_cache", False):
+                    self._log_dsv4_extended_match_divergence(request)
         elif self.prefix_cache is not None and not _bypass:
             # Use legacy prefix cache (gpl-stripped fetch; suffix re-attached)
             cache, remaining = _call_with_optional_cache_extra(
@@ -7068,6 +7849,7 @@ class Scheduler:
             _gpl = getattr(request, "_gen_prompt_len", 0) or 0
             if (
                 getattr(self, "_uses_openpangu_cache", False)
+                or getattr(self, "_uses_ernie55_cache", False)
                 or getattr(self, "_uses_glm5_next_cache", False)
             ):
                 # The typed snapshot is the exact full effective prompt's N-1
@@ -7226,6 +8008,7 @@ class Scheduler:
                         self.memory_aware_cache is not None
                         and not _disk_needs_worker_dequant
                         and not getattr(self, "_uses_openpangu_cache", False)
+                        and not getattr(self, "_uses_ernie55_cache", False)
                         and not getattr(self, "_uses_glm5_next_cache", False)
                     ):
                         try:
@@ -7389,7 +8172,11 @@ class Scheduler:
             # clean prompt-boundary snapshot into the prefix cache (#58) —
             # otherwise an identical retry re-prefills the whole prompt.
             if (
-                self.block_aware_cache is not None
+                (
+                    self.block_aware_cache is not None
+                    or getattr(self, "_m3_aligned_prefix", False)
+                    or getattr(self, "_uses_dsv41_cache", False)
+                )
                 and not getattr(request, "_bypass_prefix_cache", False)
                 and int(getattr(request, "cached_tokens", 0) or 0)
                 < len(request.prompt_token_ids)
@@ -7464,7 +8251,14 @@ class Scheduler:
                     # remove() drops the generator request (#58). Metal has
                     # synchronized by this point so the snapshot is safe to
                     # detach and store.
-                    if (
+                    if salvage_req is not None and (
+                        getattr(self, "_m3_aligned_prefix", False) or getattr(self, "_uses_dsv41_cache", False)
+                    ):
+                        try:
+                            self._salvage_stopped_request(uid, request_id, salvage_req)
+                        except Exception as e:
+                            logger.warning(f"Stopped-request salvage failed for {request_id}: {e}")
+                    elif (
                         salvage_req is not None
                         and self.block_aware_cache is not None
                         and hasattr(self.batch_generator, "take_prompt_snapshots")
@@ -7523,6 +8317,8 @@ class Scheduler:
         }
         if getattr(request, "_cache_extra_keys", None):
             store_kwargs["cache_extra_keys"] = dict(request._cache_extra_keys)
+        if getattr(self, "_m3_aligned_prefix", False):
+            store_kwargs["minimax_m3_boundary"] = self._m3_prefill_boundary(request) or 0
         if (
             self._is_hybrid
             and not self._uses_dsv4_cache
@@ -9150,6 +9946,25 @@ class Scheduler:
                     except Exception as e:
                         logger.debug(f"Memory check failed, skipping: {e}")
 
+            # MiniMax-M3 aligned prefix: whatever tier restored this prefix, keep only the part a cold prefill of
+            # this request also ends a chunk at (models/minimax_m3/prefill_geometry.py).
+            if cache_to_use is not None and getattr(self, "_m3_aligned_prefix", False):
+                _m3_aligned_cache, _m3_reason = self._m3_align_restored_prefix(
+                    request, cache_to_use
+                )
+                if _m3_aligned_cache is not cache_to_use:
+                    cache_to_use = _m3_aligned_cache
+                    tokens_to_process = list(request.remaining_tokens)
+                    if cache_execution is not None:
+                        cache_execution["cached_tokens"] = int(request.cached_tokens or 0)
+                        cache_execution["prefill_tokens"] = len(tokens_to_process)
+                        cache_execution["uncached_prompt_tokens"] = max(
+                            _prompt_tokens - int(request.cached_tokens or 0), 0
+                        )
+                        cache_execution["cache_reuse_applied"] = cache_to_use is not None
+                if _m3_reason is not None:
+                    _cache_fallback_reason = _m3_reason
+
             # Insert into BatchGenerator with optional cache.
             # Wrapped in try/except to prevent lost requests — if insert fails
             # completely, put the request back in the waiting queue.
@@ -9164,7 +9979,8 @@ class Scheduler:
             _m3vl_video_grid = getattr(request, "video_grid_thw", None)
             _m3vl_active = (
                 (_m3vl_pv is not None or _m3vl_pv_video is not None)
-                and self.batch_generator.__class__.__name__ == "SingleBatchGenerator"
+                and self.batch_generator.__class__.__name__
+                in ("SingleBatchGenerator", "DSparkTextGenerator")
             )
             _m3vl_cache_replay = bool(
                 _m3vl_active
@@ -9172,7 +9988,24 @@ class Scheduler:
                 and getattr(request, "_cache_extra_keys", None)
                 and _m3_vl_cached_prefix_covers_media_tokens(self.model, request)
             )
-            if _m3vl_active and cache_to_use is not None and not _m3vl_cache_replay:
+            # Restored rows end before a new image: that image alone goes through vision, with the text around it.
+            _m3vl_tail = None
+            if (
+                _m3vl_active
+                and cache_to_use is not None
+                and not _m3vl_cache_replay
+                and _m3vl_pv_video is None
+            ):
+                from .models.minimax_m3 import prefill_geometry as _m3_geometry
+
+                if _m3_geometry.has_per_image_keys(getattr(request, "_cache_extra_keys", None)):
+                    _m3vl_tail = _m3_geometry.tail_pixels(
+                        request.prompt_token_ids,
+                        int(getattr(request, "cached_tokens", 0) or 0),
+                        _m3vl_pv,
+                        _m3vl_grid,
+                    )
+            if _m3vl_active and cache_to_use is not None and not _m3vl_cache_replay and _m3vl_tail is None:
                 logger.info(
                     "Request %s: M3 VL cache prefix ends before the final media "
                     "placeholder; releasing hit and using atomic full vision prefill",
@@ -9184,7 +10017,7 @@ class Scheduler:
                 request.cached_tokens = 0
                 request.remaining_tokens = request.prompt_token_ids
                 _cache_fallback_reason = "media_placeholders_outside_cached_prefix"
-            if _m3vl_active and not _m3vl_cache_replay:
+            if _m3vl_active and not _m3vl_cache_replay and _m3vl_tail is None:
                 tokens_to_process = list(request.prompt_token_ids)
             # DeepSeek-V4.1 VL with a media-salted prefix hit: the restored state already holds
             # every image whose span ends inside the cached prefix. If ALL images are covered the
@@ -9225,6 +10058,15 @@ class Scheduler:
                             insert_kwargs["all_tokens"] = [
                                 list(request.prompt_token_ids[:cached_prefix_len])
                             ]
+                        elif _m3vl_tail is not None:
+                            cached_prefix_len = max(
+                                0, int(getattr(request, "cached_tokens", 0) or 0)
+                            )
+                            insert_kwargs["all_tokens"] = [
+                                list(request.prompt_token_ids[:cached_prefix_len])
+                            ]
+                            insert_kwargs["pixel_values"] = [_m3vl_tail[0]]
+                            insert_kwargs["image_grid_thw"] = [_m3vl_tail[1]]
                         else:
                             if _m3vl_pv is not None:
                                 insert_kwargs["pixel_values"] = [_m3vl_pv]
@@ -9292,6 +10134,7 @@ class Scheduler:
                             # restored prefix as its context too (all_tokens / prefix store), so list it.
                             "SingleBatchGenerator",
                             "DSV41DSparkGenerator",
+                            "DSparkTextGenerator",
                         ):
                             cached_prefix_len = max(
                                 0, int(getattr(request, "cached_tokens", 0) or 0)
@@ -9334,6 +10177,16 @@ class Scheduler:
                         if _root_len >= 64 and 0 < _root_rel < len(tokens_to_process) - 1:
                             insert_kwargs["stable_root_splits"] = [_root_rel]
                             request._stable_root_len = _root_len
+                    # DeepSeek-V4.1: extra exact snapshots at the cuts (see _dsv41_prefix_cuts). A bypass request
+                    # cuts too (it stores nothing): its cold prefill is the reference a hit at a cut must equal.
+                    if (
+                        getattr(self, "_uses_dsv41_cache", False)
+                        and self.config.enable_prefix_cache
+                        and self._insert_accepts_prefix_cuts()
+                    ):
+                        _cuts = self._dsv41_prefix_cuts(request)
+                        if _cuts:
+                            insert_kwargs["prefix_cuts"] = [_cuts]
                     # Where a warm turn would re-feed after restoring. Lets
                     # the cold prefill split at the same boundary so the two
                     # arms are numerically equivalent. CAPABILITY-PROBED:
@@ -9348,6 +10201,14 @@ class Scheduler:
                     if self._insert_accepts_gen_prompt_lens():
                         insert_kwargs["gen_prompt_lens"] = [
                             int(getattr(request, "_gen_prompt_len", 0) or 0)
+                        ]
+                    # MiniMax-M3: cut the prefill at absolute chunk boundaries and at the store boundary, for cold
+                    # and cache-hit requests alike (bypass requests too: their output is the reference).
+                    if getattr(
+                        self, "_m3_aligned_prefix", False
+                    ) and self._insert_accepts_m3_prefill_plans():
+                        insert_kwargs["m3_prefill_plans"] = [
+                            self._m3_prefill_plan(request)
                         ]
                     # DeepSeek-V4.1-Flash VL (additive): attach the ImageInput
                     # list + per-token token_types (full-prompt positions); the
@@ -9467,6 +10328,12 @@ class Scheduler:
                                 insert_kwargs["logits_processors"] = [
                                     request_processors
                                 ]
+                        if getattr(
+                            self, "_m3_aligned_prefix", False
+                        ) and self._insert_accepts_m3_prefill_plans():
+                            insert_kwargs["m3_prefill_plans"] = [
+                                self._m3_prefill_plan(request)
+                            ]
                         # DSV4.1 VL: the cache-free retry prefills the whole prompt, so it must
                         # carry every image (the cached attempt may have omitted covered ones).
                         if getattr(request, "dsv41_vl_images", None) is not None and isinstance(
@@ -9905,7 +10772,10 @@ class Scheduler:
                     or getattr(request, "_vmlx_prefill_usage", None)
                 ),
                 spec_stats=(
-                    _native_mtp_spec_stats_for(response.uid)
+                    (
+                        _native_mtp_spec_stats_for(response.uid)
+                        or _text_lane_dspark_spec_stats_for(self.batch_generator, response.uid)
+                    )
                     if getattr(response, "finish_reason", None) is not None
                     else None
                 ),
@@ -9955,6 +10825,17 @@ class Scheduler:
                 # Extract cache for future reuse
                 if getattr(response, "stable_root_snapshot", None) is not None:
                     request._stable_root_snapshot = response.stable_root_snapshot
+                if getattr(self, "_uses_dsv41_cache", False) and getattr(response, "boundary_checkpoints", None):
+                    # (absolute position, exact DeepseekV41Cache snapshot) from the prefix cuts: stored with the N-1
+                    # entry in cleanup (_store_dsv41_cut_checkpoints).
+                    request._dsv41_cut_checkpoints = list(response.boundary_checkpoints)
+                if (
+                    self._stores_reply(request, finish_reason)
+                    and string_stop_truncate < 0
+                    and self._terminal_cache_capture_enabled(request, response)
+                ):
+                    # The live cache holds the reply (prompt + generated rows): the next turn renders it back.
+                    request._dsv41_generation_end = self._dsv41_generation_end_entry(request, response)
                 if self._terminal_cache_capture_enabled(request, response):
                     try:
                         # CLEAN PROMPT-BOUNDARY SNAPSHOT (DSV4 fast path).
@@ -9969,6 +10850,13 @@ class Scheduler:
                         # truncation guard entirely.
                         snapshot_cache = getattr(
                             response, "prompt_cache_snapshot", None
+                        )
+                        # MiniMax-M3: the generator hands over a boundary marker (the live cache objects + the
+                        # prompt row count), not a copy. The request has stopped writing, so take the
+                        # prompt-boundary views now: they alias the live buffers and the store copies them block
+                        # by block (models/minimax_m3/prompt_boundary.py).
+                        snapshot_cache = self._m3_snapshot_from_marker(
+                            request, snapshot_cache
                         )
                         # DSV4 EXTENDED STORE: zero-copy delta transport that
                         # continues the prompt chain through decode, ending at
@@ -10157,6 +11045,11 @@ class Scheduler:
                                         and not (
                                             getattr(
                                                 self, "_uses_m3_msa_cache", False
+                                            )
+                                            # Aligned M3 hits continue in the cold prefill's chunks: their
+                                            # prompt snapshot IS the clean prefill state (no re-prefill).
+                                            and not getattr(
+                                                self, "_m3_aligned_prefix", False
                                             )
                                             and int(
                                                 getattr(
@@ -10458,6 +11351,9 @@ class Scheduler:
                                             )
                                             > 0
                                             and m3_key_tokens
+                                            and not getattr(
+                                                self, "_m3_aligned_prefix", False
+                                            )
                                         ):
                                             logger.info(
                                                 "MiniMax-M3 paged prefix store using "
@@ -10475,11 +11371,18 @@ class Scheduler:
                                             cache_for_extract = None
                                         else:
                                             # Cold M3 requests may safely use the
-                                            # generator's clean prompt snapshot.
+                                            # generator's clean prompt snapshot. Without
+                                            # one, the live cache's first N-1 rows are
+                                            # the prompt rows (append-only lanes): take
+                                            # them as views instead of the full
+                                            # host-round-trip copy.
                                             cache_for_extract = (
                                                 snapshot_cache
                                                 if snapshot_cache is not None
-                                                else self._truncate_cache_to_prompt_length(
+                                                else self._m3_live_prompt_views(
+                                                    request, raw_cache, prompt_len - 1
+                                                )
+                                                or self._truncate_cache_to_prompt_length(
                                                     raw_cache, prompt_len
                                                 )
                                             )
@@ -10531,6 +11434,12 @@ class Scheduler:
                                             # disk key is prompt-stripped and
                                             # would mismatch the chain state.
                                             and not extended_store_armed
+                                            and self._m3_copy_fits(
+                                                request,
+                                                cache_for_extract,
+                                                self._m3_rows(cache_for_extract),
+                                                "prompt-SSD",
+                                            )
                                         ):
                                             try:
                                                 from .mllm_batch_generator import (
@@ -10691,14 +11600,16 @@ class Scheduler:
                                         request._extracted_cache = None
                                 elif (
                                     getattr(self, "_uses_openpangu_cache", False)
+                                    or getattr(self, "_uses_ernie55_cache", False)
+                                    or getattr(self, "_uses_hy4_cache", False)
                                     or getattr(self, "_uses_glm5_next_cache", False)
                                 ):
-                                    # SingleBatchGenerator captured this exact
-                                    # N-1 typed boundary before consuming the
-                                    # final prompt token. Never fall back to the
-                                    # live post-decode path-dependent state.
                                     _typed_family = (
-                                        "glm5_next"
+                                        "hy_v4_flash"
+                                        if getattr(self, "_uses_hy4_cache", False)
+                                        else "ernie5_5_moe"
+                                        if getattr(self, "_uses_ernie55_cache", False)
+                                        else "glm5_next"
                                         if getattr(
                                             self, "_uses_glm5_next_cache", False
                                         )
@@ -10706,13 +11617,24 @@ class Scheduler:
                                     )
                                     if snapshot_cache is not None:
                                         request._extracted_cache = snapshot_cache
-                                        request._extracted_cache_key_tokens = list(
-                                            request.prompt_token_ids[:-1]
-                                        )
+                                        if getattr(self, "_uses_ernie55_cache", False) or getattr(self, "_uses_hy4_cache", False):
+                                            _snap_off = int(getattr(snapshot_cache[0], "offset", 0) or 0)
+                                            _snap_len = (
+                                                _snap_off
+                                                if 0 < _snap_off <= len(request.prompt_token_ids)
+                                                else max(0, len(request.prompt_token_ids) - 1)
+                                            )
+                                            request._extracted_cache_key_tokens = list(
+                                                request.prompt_token_ids[:_snap_len]
+                                            )
+                                        else:
+                                            request._extracted_cache_key_tokens = list(
+                                                request.prompt_token_ids[:-1]
+                                            )
                                         request._extracted_cache_from_prompt_snapshot = True
                                         logger.info(
                                             "%s prefix store using exact typed "
-                                            "N-1 prompt snapshot (%d layers, %d key tokens)",
+                                            "prompt snapshot (%d layers, %d key tokens)",
                                             _typed_family,
                                             len(snapshot_cache),
                                             len(request._extracted_cache_key_tokens),
@@ -10776,6 +11698,9 @@ class Scheduler:
                                         )
                                         > 0
                                         and m3_key_tokens
+                                        and not getattr(
+                                            self, "_m3_aligned_prefix", False
+                                        )
                                     ):
                                         logger.info(
                                             "MiniMax-M3 prefix cache store using "
@@ -10932,7 +11857,7 @@ class Scheduler:
             {
                 type(layer).__name__
                 for layer in live_cache
-                if type(layer) not in (KVCache, RotatingKVCache)
+                if type(layer).__name__ not in ("KVCache", "RotatingKVCache", "Fp8KVCache", "RotatingFp8KVCache")
             }
         )
         if exotic:
@@ -10954,11 +11879,19 @@ class Scheduler:
             # boundary-sized arrays rather than views of the live buffers.
             import mlx.core as mx
 
+            to_eval = []
             for layer in assembled:
-                if type(layer).__name__ == "KVCache":
+                cname = type(layer).__name__
+                if cname == "KVCache":
                     layer.keys = mx.contiguous(layer.keys)
                     layer.values = mx.contiguous(layer.values)
-            mx.eval(*[a for layer in assembled for a in (layer.keys, layer.values)])
+                    to_eval.extend((layer.keys, layer.values))
+                elif cname in ("Fp8KVCache", "RotatingFp8KVCache") and getattr(layer, "k_u8", None) is not None:
+                    to_eval.extend((layer.k_u8, layer.k_scales, layer.v_u8, layer.v_scales))
+                elif getattr(layer, "keys", None) is not None and not hasattr(layer, "k_u8"):
+                    to_eval.extend((layer.keys, layer.values))
+            if to_eval:
+                mx.eval(*to_eval)
         logger.info(
             "Mixed-SWA %s store for %s: exact prompt-boundary cache assembled "
             "inline (%d layers, boundary=%d) — skipped the clean re-prefill",
@@ -11030,7 +11963,7 @@ class Scheduler:
             if seed is None:
                 return None, 0
             if len(seed) != len(self.model.layers) or any(
-                type(layer) not in (KVCache, RotatingKVCache)
+                type(layer).__name__ not in ("KVCache", "RotatingKVCache", "Fp8KVCache", "RotatingFp8KVCache")
                 or int(layer.offset) != boundary
                 for layer in seed
             ):
@@ -11247,6 +12180,10 @@ class Scheduler:
                 and self._uses_dsv4_cache
                 and request.status == RequestStatus.FINISHED_LENGTH_CAPPED
                 and not getattr(request, "_extracted_cache_from_prompt_snapshot", False)
+                # DSV4.1 always stores the generator's exact N-1 prompt snapshot (taken before decode), on every
+                # tier; only the memory-aware path never set the flag above, so a max_tokens-capped reply left the
+                # RAM tier without the prompt entry and the next turn re-prefilled the whole conversation.
+                and not getattr(self, "_uses_dsv41_cache", False)
             ):
                 # DSV4 DeepseekV4Cache includes CSA/HCA pool state in addition
                 # to local SWA KV. After a length-capped decode, the live cache
@@ -11925,6 +12862,21 @@ class Scheduler:
                                     _paged_store_kwargs["cache_extra_keys"] = dict(
                                         request._cache_extra_keys
                                     )
+                                if getattr(self, "_m3_aligned_prefix", False):
+                                    # The geometry the stored rows were computed in is the producing prefill's.
+                                    _paged_store_kwargs["minimax_m3_boundary"] = (
+                                        self._m3_prefill_boundary(request) or 0
+                                    )
+                                if getattr(request, "_m3_zero_copy_store", False):
+                                    # Views of the live cache: copy them to the SSD writer block by block,
+                                    # never more than this many bytes in flight, and hold no RAM copy.
+                                    from .models.minimax_m3.prompt_boundary import (
+                                        store_inflight_bytes as _m3_inflight_bytes,
+                                    )
+
+                                    _paged_store_kwargs["minimax_m3_stream_inflight_bytes"] = (
+                                        _m3_inflight_bytes()
+                                    )
                                 if (
                                     self._is_hybrid
                                     and not self._uses_dsv4_cache
@@ -11943,6 +12895,12 @@ class Scheduler:
                                 _terminal_store_kwargs = dict(_paged_store_kwargs)
                                 if _defer_final_store_gc:
                                     _terminal_store_kwargs["defer_post_fence_gc"] = True
+                                if (
+                                    getattr(self, "_uses_dsv41_cache", False)
+                                    or getattr(self, "_m3_aligned_prefix", False)
+                                    or getattr(request, "_dsv41_generation_end", None) is not None
+                                ):
+                                    self._store_dsv41_cut_checkpoints(request, request_id, _terminal_store_kwargs)
                                 for _bkey, _bstates in (getattr(request, "_naive_boundary_checkpoints", None) or []):
                                     checkpoint_id = f"{request_id}:native-boundary-{len(_bkey)}"
                                     try:
@@ -12082,6 +13040,7 @@ class Scheduler:
                             _gpl_store = getattr(request, "_gen_prompt_len", 0) or 0
                             if (
                                 getattr(self, "_uses_openpangu_cache", False)
+                                or getattr(self, "_uses_ernie55_cache", False)
                                 or getattr(self, "_uses_glm5_next_cache", False)
                             ):
                                 _gpl_store = 0
@@ -12094,6 +13053,13 @@ class Scheduler:
                             if cache_key_override is not None:
                                 cache_to_store = request._extracted_cache
                                 cache_key_tokens = list(cache_key_override)
+                            elif not self._m3_copy_fits(
+                                request,
+                                request._extracted_cache,
+                                max(prompt_len - 1, 0),
+                                "whole-prompt",
+                            ):
+                                cache_to_store = None
                             else:
                                 cache_to_store = self._truncate_cache_to_prompt_length(
                                     request._extracted_cache, prompt_len
@@ -12223,15 +13189,23 @@ class Scheduler:
                                         None,
                                     ),
                                 )
+                                if getattr(self, "_uses_dsv41_cache", False) or getattr(self, "_m3_aligned_prefix", False):
+                                    self._store_dsv41_cut_checkpoints(request, request_id)
                                 if stored:
                                     if (
                                         getattr(self, "_uses_openpangu_cache", False)
+                                        or getattr(self, "_uses_ernie55_cache", False)
+                                        or getattr(self, "_uses_hy4_cache", False)
                                         or getattr(
                                             self, "_uses_glm5_next_cache", False
                                         )
                                     ):
                                         _typed_family = (
-                                            "glm5_next"
+                                            "hy_v4_flash"
+                                            if getattr(self, "_uses_hy4_cache", False)
+                                            else "ernie5_5_moe"
+                                            if getattr(self, "_uses_ernie55_cache", False)
+                                            else "glm5_next"
                                             if getattr(
                                                 self,
                                                 "_uses_glm5_next_cache",
@@ -12314,6 +13288,13 @@ class Scheduler:
                             if cache_key_override is not None:
                                 cache_to_store = request._extracted_cache
                                 cache_key_tokens = list(cache_key_override)
+                            elif not self._m3_copy_fits(
+                                request,
+                                request._extracted_cache,
+                                max(prompt_len - 1, 0),
+                                "whole-prompt",
+                            ):
+                                cache_to_store = None
                             else:
                                 cache_to_store = self._truncate_cache_to_prompt_length(
                                     request._extracted_cache, prompt_len
@@ -13414,6 +14395,8 @@ class Scheduler:
             generator_path = "single_active"
         elif generator_cls == "DSV41DSparkGenerator":
             generator_path = "dsv41_dspark"
+        elif generator_cls == "DSparkTextGenerator":
+            generator_path = "dspark_text"
         elif generator_cls == "DSV4BatchGenerator":
             generator_path = "dsv4"
         elif generator_cls == "BatchGenerator":
@@ -13504,7 +14487,7 @@ class Scheduler:
         }
         if generator_cls == "BatchGenerator":
             try:
-                from .patches.mlx_lm_mtp.batch_generator import (
+                from .text_mtp.lane_stats import (
                     native_mtp_stats_snapshot,
                 )
 
@@ -13520,7 +14503,7 @@ class Scheduler:
                     stats["batch_generator"].update(native_mtp_stats)
             except Exception as exc:
                 logger.debug("Native MTP telemetry snapshot unavailable: %s", exc)
-        elif generator_cls in {"SingleBatchGenerator", "DSV41DSparkGenerator", "DSV4BatchGenerator"}:
+        elif generator_cls in {"SingleBatchGenerator", "DSV41DSparkGenerator", "DSparkTextGenerator", "DSV4BatchGenerator"}:
             stats["batch_generator"].update(
                 {
                     "prompt_snapshot_max_bytes": getattr(
@@ -13609,6 +14592,8 @@ class Scheduler:
                 engine_path = "single_active"
             elif generator_cls == "DSV41DSparkGenerator":
                 engine_path = "dsv41_dspark"
+            elif generator_cls == "DSparkTextGenerator":
+                engine_path = "dspark_text"
             elif generator_cls == "DSV4BatchGenerator":
                 engine_path = "dsv4"
             elif generator_cls == "BatchGenerator":
@@ -13623,7 +14608,7 @@ class Scheduler:
                 "single_active_decode": engine_path in {"single_active", "dsv41_dspark"},
                 "max_num_seqs": self.config.max_num_seqs,
             }
-            if generator_cls in {"SingleBatchGenerator", "DSV41DSparkGenerator", "DSV4BatchGenerator"}:
+            if generator_cls in {"SingleBatchGenerator", "DSV41DSparkGenerator", "DSparkTextGenerator", "DSV4BatchGenerator"}:
                 base["batch_generator"].update(
                     {
                         "prompt_snapshot_max_bytes": getattr(

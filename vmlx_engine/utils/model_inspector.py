@@ -260,6 +260,10 @@ class ModelInfo:
     weight_files: list[str] = field(default_factory=list)
     total_weight_size_gb: float = 0.0
     config: dict[str, Any] = field(default_factory=dict)
+    fp8_weight_scheme: str = "none"
+    has_fp8_attention_kv: bool = False
+    kv_cache_scheme: Optional[str] = None
+    fp8_scheme_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def is_moe(self) -> bool:
@@ -377,9 +381,21 @@ def inspect_model(model_path: str) -> ModelInfo:
         model_type in NEMOTRON_H_MODEL_TYPES and moe_latent_size is not None
     )
 
-    # Hybrid (Mamba + attention)
+    # Hybrid (Mamba/GDN/HCA + attention)
     hybrid_pattern = config.get("hybrid_override_pattern")
-    is_hybrid = hybrid_pattern is not None
+    layer_types = _cfg("layer_types")
+    compress_ratios = _cfg("compress_ratios")
+    is_hybrid = (
+        hybrid_pattern is not None
+        or (
+            isinstance(layer_types, list)
+            and any(
+                str(lt).lower() in ("linear_attention", "mamba", "mamba2", "gated_delta_net", "sliding_attention")
+                for lt in layer_types
+            )
+        )
+        or (isinstance(compress_ratios, list) and len(set(compress_ratios)) > 1)
+    )
 
     # Multimodal
     is_mllm = "vision_config" in config or "visual" in config
@@ -402,16 +418,52 @@ def inspect_model(model_path: str) -> ModelInfo:
         if jang_cfg_path.exists():
             try:
                 jang_meta = json.loads(jang_cfg_path.read_text())
-                if jang_meta.get("format") in ("jang", "jjqf", "mxq"):
+                fmt_val = str(jang_meta.get("format") or "").lower()
+                profile_val = str(jang_meta.get("profile") or "").upper()
+                if (
+                    fmt_val in ("jang", "jjqf", "mxq", "jangtq", "jangtq2")
+                    or profile_val.startswith("JANG")
+                ):
                     is_jang = True
                     q = jang_meta.get("quantization", {})
-                    jang_target_bits = q.get("target_bits")
-                    jang_actual_bits = q.get("actual_bits")
-                    jang_block_size = q.get("block_size", 64)
+                    qsum = jang_meta.get("quantization_summary", {})
+                    jang_target_bits = q.get("target_bits") or q.get("bits")
+                    jang_actual_bits = (
+                        q.get("actual_bits")
+                        or q.get("effective_bits_per_parameter")
+                        or qsum.get("effective_bpw")
+                    )
+                    jang_block_size = q.get("block_size") or q.get("group_size") or 64
                     is_quantized = True
                     break
             except (json.JSONDecodeError, OSError):
                 pass
+
+    # Wide FP8 / OCP MXFP8 / FP8-attention / mixed FP8+MXFP4 / FP8+NVFP4 detection
+    # strictly from config.json + safetensors headers (NO model-name regex).
+    fp8_weight_scheme = "none"
+    has_fp8_attention_kv = False
+    kv_cache_scheme = None
+    fp8_scheme_counts: dict[str, int] = {}
+    try:
+        from .fp8_format_detector import inspect_fp8_and_mixed_checkpoint
+
+        fp8_prof = inspect_fp8_and_mixed_checkpoint(path)
+        fp8_weight_scheme = fp8_prof.weight_scheme
+        has_fp8_attention_kv = fp8_prof.has_fp8_attention_kv
+        kv_cache_scheme = fp8_prof.kv_cache_scheme
+        fp8_scheme_counts = dict(fp8_prof.scheme_counts)
+        if fp8_prof.has_fp8_weights or fp8_prof.has_nvfp4_weights or fp8_prof.has_mxfp4_weights:
+            is_quantized = True
+            if quant_mode is None:
+                quant_mode = fp8_weight_scheme
+            if quant_bits is None:
+                if fp8_prof.has_fp8_weights and not (fp8_prof.has_nvfp4_weights or fp8_prof.has_mxfp4_weights):
+                    quant_bits = 8
+                elif (fp8_prof.has_nvfp4_weights or fp8_prof.has_mxfp4_weights) and not fp8_prof.has_fp8_weights:
+                    quant_bits = 4
+    except Exception:
+        pass
 
     return ModelInfo(
         model_path=str(path.resolve()),
@@ -442,6 +494,10 @@ def inspect_model(model_path: str) -> ModelInfo:
         weight_files=weight_files,
         total_weight_size_gb=total_size_gb,
         config=config,
+        fp8_weight_scheme=fp8_weight_scheme,
+        has_fp8_attention_kv=has_fp8_attention_kv,
+        kv_cache_scheme=kv_cache_scheme,
+        fp8_scheme_counts=fp8_scheme_counts,
     )
 
 

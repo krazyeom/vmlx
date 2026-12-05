@@ -49,6 +49,60 @@ class TestHealthEndpoint:
         assert _loaded_dspark_health_status(engine) is None
         assert _loaded_dspark_health_status(None) is None
 
+    def test_text_lane_dspark_status_reads_the_minimax_runtime(self):
+        """MiniMax-M3 / M3.1 text-lane drafters (dspark.runtime.attach_text_lane -> model._vmlx_dspark_runtime) are
+        reported by /health; the MiniCPM status (which also drives the DSpark session-cache report / clear) is not
+        widened to them."""
+        from vmlx_engine.server import _loaded_dspark_health_status, _text_lane_dspark_health_status
+
+        runtime = {"target": object(), "drafter": object(), "max_draft": 14, "fixed_width": None}
+        engine = SimpleNamespace(_loaded=True, _model=SimpleNamespace(_vmlx_dspark_runtime=runtime))
+        assert _text_lane_dspark_health_status(engine) == {
+            "enabled": True, "method": "dspark", "lane": "text", "draft_model_loaded": True,
+            "num_draft_tokens": 14, "adaptive_width": True, "request_dependent": True,
+        }
+        assert _loaded_dspark_health_status(engine) is None
+        runtime["grow_draft_ladder"] = True
+        growing = _text_lane_dspark_health_status(engine)
+        assert growing["num_draft_tokens"] is None
+        assert growing["initial_draft_tokens"] == 14
+        assert growing["adaptive_ceiling"] is None and growing["draft_ladder_grows"] is True
+        runtime["fixed_width"] = 3                      # VMLX_DSPARK_WIDTH diagnostic lever
+        assert _text_lane_dspark_health_status(engine)["adaptive_width"] is False
+        engine._loaded = False
+        assert _text_lane_dspark_health_status(engine) is None
+        engine._loaded = True
+        runtime["drafter"] = None
+        assert _text_lane_dspark_health_status(engine) is None
+        engine._model = SimpleNamespace(_dspark={"target": object(), "drafter": object(), "max_draft": 6})
+        assert _text_lane_dspark_health_status(engine) is None
+        assert _text_lane_dspark_health_status(None) is None
+
+    def test_native_dsv41_dspark_health_requires_the_loaded_native_objects(self):
+        from vmlx_engine.server import _native_dsv41_dspark_health_status
+        from vmlx_engine.utils.dsv41_dspark_generator import DSV41DSparkGenerator
+
+        gen = DSV41DSparkGenerator.__new__(DSV41DSparkGenerator)
+        gen._runner = SimpleNamespace(adaptive=True)
+        scheduler = SimpleNamespace(batch_generator=gen)
+        model = SimpleNamespace(model_type="deepseek_v41", _rt=object(), _dspark=object())
+        engine = SimpleNamespace(_loaded=True, _model=model,
+                                 _engine=SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler)))
+        status = _native_dsv41_dspark_health_status(engine)
+        assert status["enabled"] is True and status["draft_model_loaded"] is True
+        assert status["method"] == "dspark" and status["lane"] == "deepseek-v4.1"
+        assert status["adaptive_governor"] is True
+        scheduler.batch_generator = None
+        assert _native_dsv41_dspark_health_status(engine)["adaptive_governor"] is None
+        model._dspark = None
+        assert _native_dsv41_dspark_health_status(engine) is None
+        model._dspark = object()
+        model.model_type = "other"
+        assert _native_dsv41_dspark_health_status(engine) is None
+        model.model_type = "deepseek_v41"
+        engine._loaded = False
+        assert _native_dsv41_dspark_health_status(engine) is None
+
     def test_image_health_does_not_advertise_text_cache_or_sampling(self, monkeypatch, tmp_path):
         from vmlx_engine import server
         monkeypatch.setattr(server, "_model_type", "image")

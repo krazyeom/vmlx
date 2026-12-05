@@ -550,6 +550,16 @@ class BatchedEngine(BaseEngine):
                 message["content"] = parts
         return rendered
 
+    def _chat_encode_add_special_tokens(self) -> bool:
+        """Return the registry-owned chat encoding policy for this family."""
+        try:
+            hints = get_model_config_registry().get_architecture_hints(
+                self._model_name
+            )
+            return bool(hints.get("chat_encode_add_special_tokens", False))
+        except Exception:
+            return False
+
     def _m3_vl_active(
         self,
         images: list | None,
@@ -580,6 +590,7 @@ class BatchedEngine(BaseEngine):
         videos: list | None,
         *,
         enable_thinking: bool | None = None,
+        tools: list[dict] | None = None,
     ):
         """Run the MiniMax processor for image and/or video content."""
         from ..models.minimax_m3.m3_vl_preprocess import preprocess_m3_vl_messages
@@ -589,10 +600,11 @@ class BatchedEngine(BaseEngine):
         )
         return preprocess_m3_vl_messages(
             model_path,
-            messages,
+            self._normalize_tool_call_arguments_for_template(messages),
             extra_images=images or None,
             extra_videos=videos or None,
             enable_thinking=enable_thinking,
+            tools=tools,
         )
 
     def _dsv41_vl_active(self, images: list | None) -> bool:
@@ -639,6 +651,47 @@ class BatchedEngine(BaseEngine):
             reasoning_effort=reasoning_effort,
             tools=tools,
             source_messages=source_messages,
+        )
+
+    def _hy4_vl_active(self, images: list | None) -> bool:
+        """True iff a hy_v4_flash model with loaded vision_tower is serving an image request."""
+        if not images:
+            return False
+        try:
+            from ..models.hy_v4_flash.vision import hy4_vl_enabled, is_hy4_vl_model
+        except Exception:
+            return False
+        if not hy4_vl_enabled():
+            return False
+        return is_hy4_vl_model(self._model)
+
+    def _hy4_vl_preprocess(
+        self,
+        messages: list[dict],
+        images: list | None,
+        *,
+        enable_thinking: bool | None = None,
+        reasoning_effort: Any = None,
+        tools: list | None = None,
+        chat_template_kwargs: dict | None = None,
+        source_messages: list | None = None,
+    ):
+        """Return (expanded_ids, pixel_values, image_grid_thw) for Hy4-flash VL, or None."""
+        from ..models.hy_v4_flash.vision import preprocess_hy4_vl
+
+        model_path = (
+            getattr(self._scheduler_config, "model_path", None) or self._model_name
+        )
+        src_msgs = source_messages if source_messages is not None else messages
+        return preprocess_hy4_vl(
+            model_path,
+            self._tokenizer,
+            self._normalize_tool_call_arguments_for_template(src_msgs),
+            images or [],
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+            chat_template_kwargs=chat_template_kwargs,
         )
 
     def _use_simple_mllm_media_fallback(
@@ -1419,6 +1472,37 @@ class BatchedEngine(BaseEngine):
         self._model = self._mllm_instance.model
         self._processor = self._mllm_instance.processor
 
+        dspark_mode = os.environ.get("VMLX_DSPARK", "").strip().lower()
+        is_inkling = getattr(self._model, "model_type", None) in {"inkling2", "inkling2_loop"}
+        if is_inkling:
+            from pathlib import Path
+
+            self._model._inkling_native_dspark_bundle = str(Path(self._model_name).resolve())
+        from ..speculative import is_dflash2_enabled
+        if is_inkling and dspark_mode not in {"0", "false", "off"} and not is_dflash2_enabled():
+            from ..models.inkling2.dspark_loader import load_inkling_dspark
+
+            def load_native_inkling_head():
+                required = dspark_mode in {"1", "true", "on"}
+                try:
+                    loaded = load_inkling_dspark(
+                        Path(self._model_name), self._model.language_model, required=required
+                    )
+                except (OSError, ValueError, KeyError) as exc:
+                    if required:
+                        raise
+                    logger.warning("Inkling native DSpark asset skipped: %s", exc)
+                    return None
+                if loaded is not None:
+                    loaded[0].bind(self._model)
+                return loaded
+
+            loaded = await loop.run_in_executor(loader_executor, load_native_inkling_head)
+            if loaded is not None:
+                self._model._inkling_native_dspark, head_source = loaded
+                self._model._inkling_native_dspark_source = head_source
+                logger.info("Inkling native DSpark head loaded from %s weights", head_source)
+
         # Create MLLM scheduler config with batch generator support
         default_scheduler = SchedulerConfig()
         if self._scheduler_config and hasattr(self._scheduler_config, "max_num_seqs"):
@@ -1585,11 +1669,20 @@ class BatchedEngine(BaseEngine):
                     _mx_pre.synchronize()
             except Exception:
                 pass
-            return load_model_with_fallback(
+            loaded = load_model_with_fallback(
                 self._model_name,
                 tokenizer_config=tokenizer_config,
                 skip_turboquant=_skip_tq,
             )
+            # Text-lane DSpark (MiniMax-M3 / M3.1 bundles that ship dspark/): attach the drafter runtime on this
+            # worker thread; the scheduler then decodes eligible requests with DSparkTextGenerator.
+            try:
+                from ..dspark.runtime import attach_text_lane
+
+                attach_text_lane(loaded[0], self._model_name)
+            except Exception as _dspark_err:  # noqa: BLE001
+                logger.warning("DSpark text lane not attached: %s", _dspark_err)
+            return loaded
 
         self._model, self._tokenizer = await loop.run_in_executor(
             loader_executor, _load
@@ -1865,8 +1958,13 @@ class BatchedEngine(BaseEngine):
             else:
                 return 0, None
 
-            tokens_with = self._encode_rendered_prompt(enc, prompt_with_gen)
-            tokens_without = self._encode_rendered_prompt(enc, prompt_without_gen)
+            add_special_tokens = self._chat_encode_add_special_tokens()
+            tokens_with = self._encode_rendered_prompt(
+                enc, prompt_with_gen, add_special_tokens
+            )
+            tokens_without = self._encode_rendered_prompt(
+                enc, prompt_without_gen, add_special_tokens
+            )
             gen_len = len(tokens_with) - len(tokens_without)
             if gen_len > 0:
                 logger.debug(f"Gen prompt len: {gen_len} tokens")
@@ -1931,10 +2029,12 @@ class BatchedEngine(BaseEngine):
         return gen_len
 
     @staticmethod
-    def _encode_rendered_prompt(enc, prompt: str) -> list[int]:
-        """Encode an already-rendered chat template without adding BOS/EOS."""
+    def _encode_rendered_prompt(
+        enc, prompt: str, add_special_tokens: bool = False
+    ) -> list[int]:
+        """Encode rendered chat with the registry-owned special-token policy."""
         try:
-            return enc(prompt, add_special_tokens=False)
+            return enc(prompt, add_special_tokens=add_special_tokens)
         except TypeError:
             return enc(prompt)
 
@@ -2014,7 +2114,11 @@ class BatchedEngine(BaseEngine):
                 f"Tokenizer {type(tokenizer).__name__} has no encode method"
             )
 
-        token_ids = list(self._encode_rendered_prompt(enc, prompt))
+        token_ids = list(
+            self._encode_rendered_prompt(
+                enc, prompt, self._chat_encode_add_special_tokens()
+            )
+        )
         gen_prompt_len = max(0, min(int(gen_prompt_len or 0), len(token_ids)))
         cache_prompt_token_ids = (
             token_ids[:-gen_prompt_len] if gen_prompt_len > 0 else token_ids
@@ -2076,6 +2180,10 @@ class BatchedEngine(BaseEngine):
         # first follow-up whenever L2 is near the size ceiling.
         if not messages:
             return []
+        # MLLM scheduler does not consume segment_boundaries; skip re-tokenizing
+        # every message prefix on VLM/omni tool loops.
+        if getattr(self, "_is_mllm", False):
+            return []
         # Skip if no system or non-uniform structure — only valuable when at
         # least one message can be pinned with a role > "assistant" priority.
         roles = {m.get("role") for m in messages}
@@ -2092,9 +2200,21 @@ class BatchedEngine(BaseEngine):
             else:
                 return []
 
+            # Only compute key priority boundaries (leading system block + final
+            # message) in O(1) renders instead of O(N^2) prefix re-renders on
+            # deep multi-turn tool loops.
+            candidate_indices: list[int] = []
+            if messages[0].get("role") == "system":
+                sys_end = 1
+                while sys_end < len(messages) and messages[sys_end].get("role") == "system":
+                    sys_end += 1
+                candidate_indices.append(sys_end)
+            if len(messages) not in candidate_indices:
+                candidate_indices.append(len(messages))
+
             boundaries: list[tuple[int, str]] = []
             prev_count = 0
-            for i in range(1, len(messages) + 1):
+            for i in candidate_indices:
                 try:
                     rendered = self._apply_chat_template(
                         messages[:i],
@@ -2106,7 +2226,11 @@ class BatchedEngine(BaseEngine):
                         extra_template_kwargs=extra_template_kwargs,
                         skip_generation_prompt=True,
                     )
-                    cur_count = len(self._encode_rendered_prompt(enc, rendered))
+                    cur_count = len(
+                        self._encode_rendered_prompt(
+                            enc, rendered, self._chat_encode_add_special_tokens()
+                        )
+                    )
                 except Exception:
                     # Re-rendering can fail for partial histories on some
                     # templates (e.g. assistant-prefix-only). Skip this
@@ -3190,6 +3314,7 @@ class BatchedEngine(BaseEngine):
                 all_images,
                 all_videos,
                 enable_thinking=thinking_enabled,
+                tools=template_tools,
             )
             if _m3 is not None:
                 _ids, _pv, _grid, _pv_video, _video_grid = _m3
@@ -3221,6 +3346,22 @@ class BatchedEngine(BaseEngine):
                 kwargs["_dsv41vl_images"] = _d_imgs
                 kwargs["_dsv41vl_token_types"] = _d_ttypes
 
+        if self._hy4_vl_active(all_images):
+            _hy4 = self._hy4_vl_preprocess(
+                messages,
+                all_images,
+                enable_thinking=thinking_enabled,
+                reasoning_effort=(extra_tpl or {}).get("reasoning_effort", reasoning_effort),
+                tools=template_tools,
+                chat_template_kwargs=extra_tpl,
+                source_messages=_dsv41_vl_source_messages,
+            )
+            if _hy4 is not None:
+                _h_ids, _h_pv, _h_grid = _hy4
+                kwargs["_m3vl_prompt_token_ids"] = _h_ids
+                kwargs["_m3vl_pixel_values"] = _h_pv
+                kwargs["_m3vl_image_grid_thw"] = _h_grid
+
         return await self.generate(
             prompt=prompt,
             max_tokens=max_tokens,
@@ -3230,7 +3371,7 @@ class BatchedEngine(BaseEngine):
             videos=all_videos if all_videos else None,
             audio=all_audio if all_audio else None,
             gen_prompt_len=gen_prompt_len,
-            encode_add_special_tokens=False,
+            encode_add_special_tokens=self._chat_encode_add_special_tokens(),
             enable_thinking=thinking_enabled,
             **kwargs,
         )
@@ -3395,6 +3536,7 @@ class BatchedEngine(BaseEngine):
                 all_images,
                 all_videos,
                 enable_thinking=thinking_enabled,
+                tools=template_tools,
             )
             if _m3 is not None:
                 _ids, _pv, _grid, _pv_video, _video_grid = _m3
@@ -3425,6 +3567,22 @@ class BatchedEngine(BaseEngine):
                 kwargs["_dsv41vl_images"] = _d_imgs
                 kwargs["_dsv41vl_token_types"] = _d_ttypes
 
+        if self._hy4_vl_active(all_images):
+            _hy4 = self._hy4_vl_preprocess(
+                messages,
+                all_images,
+                enable_thinking=thinking_enabled,
+                reasoning_effort=(extra_tpl or {}).get("reasoning_effort", reasoning_effort),
+                tools=template_tools,
+                chat_template_kwargs=extra_tpl,
+                source_messages=_dsv41_vl_source_messages,
+            )
+            if _hy4 is not None:
+                _h_ids, _h_pv, _h_grid = _hy4
+                kwargs["_m3vl_prompt_token_ids"] = _h_ids
+                kwargs["_m3vl_pixel_values"] = _h_pv
+                kwargs["_m3vl_image_grid_thw"] = _h_grid
+
         async for output in self.stream_generate(
             prompt=prompt,
             max_tokens=max_tokens,
@@ -3435,7 +3593,7 @@ class BatchedEngine(BaseEngine):
             audio=all_audio if all_audio else None,
             request_id=request_id,
             gen_prompt_len=gen_prompt_len,
-            encode_add_special_tokens=False,
+            encode_add_special_tokens=self._chat_encode_add_special_tokens(),
             enable_thinking=thinking_enabled,
             **kwargs,
         ):

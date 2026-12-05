@@ -70,6 +70,7 @@ import {
 import { buildToolMediaFollowupContent } from "../../shared/toolMediaFollowup";
 import { dsv4OutputBudget } from "../../shared/dsv4RequestBudget";
 import {
+  applyFinalAnswerRecoveryThinkingOff,
   applyReasoningRequestFields,
   remoteReasoningFormatForUrl,
   type RemoteReasoningFormat,
@@ -83,6 +84,7 @@ import {
   promptTooLongChatErrorContent,
 } from "../../shared/chatErrorDisplay";
 import {
+  observeVisibleToolMarkup,
   reconcileResponsesToolBufferAtStreamEnd,
   resolveNeverEmptyAssistantAnswer,
   TOOL_CALL_MARKER_LINE_START,
@@ -101,6 +103,8 @@ import {
   calculatePrefillTps,
   estimateColdPrefillTps,
   summarizePrefillPasses,
+  buildExchangePass,
+  type ExchangePassMetrics,
   ExchangeFirstTokenClock,
   parseServerDecodeUsage,
   selectFinalDecodeTps,
@@ -2038,6 +2042,7 @@ export function registerChatHandlers(
         };
       };
       let cacheDetail = "";
+      let passCacheDetail = "";
       const recordCacheUsage = (details: any) => {
         const nextCachedTokens = Number(details?.cached_tokens);
         if (Number.isFinite(nextCachedTokens) && nextCachedTokens > 0) {
@@ -2045,9 +2050,29 @@ export function registerChatHandlers(
         }
         if (typeof details?.cache_detail === "string") {
           cacheDetail = mergeCacheDetails(cacheDetail, details.cache_detail);
+          passCacheDetail = mergeCacheDetails(passCacheDetail, details.cache_detail);
         }
       };
       const exchangeFirstTokenClock = new ExchangeFirstTokenClock();
+      // One footer row per model request once a tool loop runs: the chips above
+      // carry exchange totals, these rows carry each request's own warm and cold
+      // prefill, cache tier and TTFT.
+      const completedExchangePasses: ExchangePassMetrics[] = [];
+      let passToolNames: string[] = [];
+      let executedToolNames: string[] = [];
+      const currentExchangePass = () => buildExchangePass({
+        pass: completedExchangePasses.length + 1,
+        tools: passToolNames,
+        promptTokens,
+        cachedTokens,
+        cacheDetail: passCacheDetail,
+        ttftSeconds: exchangeFirstTokenClock.passSeconds(),
+        prefillUsage: currentPrefillUsage,
+      });
+      const exchangePassFields = (): { exchangePasses?: ExchangePassMetrics[] } =>
+        completedExchangePasses.length > 0
+          ? { exchangePasses: [...completedExchangePasses, currentExchangePass()] }
+          : {};
       let firstTokenTime: number | null = null;
       // Track actual generation time (excludes PP and tool execution pauses)
       let generationMs = 0;
@@ -2364,14 +2389,7 @@ export function registerChatHandlers(
             // thinking-off rail. Keep their bounded follow-up answer-only by
             // removing tools, but do not coerce an empty <think> sentinel.
             if (supportsInstructMode === false) return;
-            obj.enable_thinking = false;
-            obj.thinking_mode = "instruct";
-            obj.chat_template_kwargs = {
-              ...(obj.chat_template_kwargs || {}),
-              enable_thinking: false,
-            };
-            delete obj.reasoning_effort;
-            delete obj.max_thinking_tokens;
+            applyFinalAnswerRecoveryThinkingOff(obj);
           };
           const finalizeRequestBody = (obj: Record<string, any>) => {
             applyPostToolAnswerPolicy(obj);
@@ -2385,7 +2403,13 @@ export function registerChatHandlers(
               health: generationHealth,
               toolExchange: requestMessages.slice(currentTurnToolStart),
             }));
-            saveGenerationRecord();
+            // Defer intermediate SQLite record write until after Turn N+1 fetch
+            // is dispatched to the engine so tool-loop round-trips incur zero DB stall.
+            setImmediate(() => {
+              try {
+                saveGenerationRecord();
+              } catch (_) {}
+            });
             return obj;
           };
           if (useResponsesApi) {
@@ -2817,10 +2841,22 @@ export function registerChatHandlers(
           } catch (_) {}
         };
 
-        // Client-side tool call buffering: suppress content when leaked tool call XML detected.
-        // Must check RAW content before template token stripping, since markers like
-        // <minimax:tool_call> get stripped by TEMPLATE_TOKEN_REGEX and never reach fullContent.
+        // Tool call generation in progress, signalled either by the server
+        // (Responses `response.heartbeat` / `tool_call_generating`) or by leaked
+        // markup detected below. Drives the "Generating tool call" status, the
+        // stall watchdog and stream-end reconciliation.
         let clientToolCallBuffering = false;
+        // Client-side markup suppression: set ONLY when this client sees leaked
+        // tool-call XML in the RAW visible text. Must check RAW content before
+        // template token stripping, since markers like <minimax:tool_call> get
+        // stripped by TEMPLATE_TOKEN_REGEX and never reach fullContent.
+        // A server heartbeat is not markup: the server withholds native markup
+        // itself and, at stream end, sends the prose that shared a delta with
+        // the first marker as ordinary output_text. Suppressing on the
+        // heartbeat dropped that prose from the bubble and from the history
+        // replayed on the next tool step ("...waiting" for "...waiting for
+        // each result.").
+        let clientToolMarkupBuffering = false;
         // Set when the Responses reconciler rejects an all-markup terminal
         // payload. Never rendered; drives the never-empty notice at finalize.
         let rejectedControlMarkupText = "";
@@ -2874,26 +2910,27 @@ export function registerChatHandlers(
             rawAccumulated += delta;
             // Only activate buffering when tool call markers appear at the start of a line,
             // not when the model is explaining tool syntax in prose (e.g., "I'll use <tool_call>...")
-            if (!clientToolCallBuffering) {
-              // Catch real tool call formats and common hallucinated tool-call tags.
-              // Use trailing window (last 200 chars) to avoid O(n) regex on full response
-              const lineStartPattern = TOOL_CALL_MARKER_LINE_START;
-              const searchWindow =
-                rawAccumulated.length > 200
-                  ? rawAccumulated.slice(-200)
-                  : rawAccumulated;
-              if (lineStartPattern.test(searchWindow)) {
-                clientToolCallBuffering = true;
-                console.log(`[CHAT] Client-side tool call buffering activated`);
-                emitToolStatus(
-                  "generating",
-                  "",
-                  "Generating tool call...",
-                  toolIteration,
-                );
-              }
+            // Catch real tool call formats and common hallucinated tool-call tags.
+            const observed = observeVisibleToolMarkup(
+              {
+                generating: clientToolCallBuffering,
+                markupDetected: clientToolMarkupBuffering,
+              },
+              rawAccumulated,
+              TOOL_CALL_MARKER_LINE_START,
+            );
+            clientToolCallBuffering = observed.state.generating;
+            clientToolMarkupBuffering = observed.state.markupDetected;
+            if (observed.startedGenerating) {
+              console.log(`[CHAT] Client-side tool call buffering activated`);
+              emitToolStatus(
+                "generating",
+                "",
+                "Generating tool call...",
+                toolIteration,
+              );
             }
-            suppressVisibleToolDelta = clientToolCallBuffering;
+            suppressVisibleToolDelta = observed.suppress;
           }
 
           // Strip any leaked chat template tokens from the delta
@@ -3065,6 +3102,7 @@ export function registerChatHandlers(
                   ttft: ttft.toFixed(2),
                   elapsed: elapsed.toFixed(1),
                   ...remoteMetricFields(),
+                  ...exchangePassFields(),
                 },
               });
               rendererStreamNeedsFlush = true;
@@ -3553,6 +3591,7 @@ export function registerChatHandlers(
                         ttft: ttft.toFixed(2),
                         elapsed: Math.max(0, (now - startTime) / 1000).toFixed(1),
                         ...remoteMetricFields(),
+                        ...exchangePassFields(),
                       },
                     });
                   }
@@ -3706,6 +3745,7 @@ export function registerChatHandlers(
                         toolIteration,
                       );
                       clientToolCallBuffering = false;
+                      clientToolMarkupBuffering = false;
                       try {
                         await rdr.cancel();
                       } catch (_) {}
@@ -3782,6 +3822,7 @@ export function registerChatHandlers(
           if (!reconciliation.clearSpeculativeBuffering) return;
 
           clientToolCallBuffering = false;
+          clientToolMarkupBuffering = false;
           if (reconciliation.rejectedControlMarkup) {
             // Retained (never rendered as prose) so the finalizer can tell the
             // user why this turn has no answer instead of leaving it blank.
@@ -3825,6 +3866,10 @@ export function registerChatHandlers(
         // ─── Helper: send follow-up request and stream response ────────────
         const sendFollowUp = async (): Promise<boolean> => {
           finishServerDecodePass();
+          completedExchangePasses.push(currentExchangePass());
+          passToolNames = executedToolNames;
+          executedToolNames = [];
+          passCacheDetail = "";
           completedPrefillPasses.push(currentPrefillUsage);
           currentPrefillUsage = undefined;
           firstPass ??= { promptTokens, cachedTokens };
@@ -3937,6 +3982,7 @@ export function registerChatHandlers(
 
           const pendingImageDataUrls: string[] = [];
           const pendingVideoDataUrls: string[] = [];
+          executedToolNames = receivedToolCalls.map((tc) => tc.function.name);
           for (const tc of receivedToolCalls) {
             // Check abort between each tool — don't make user wait for all tools to finish
             if (abortController.signal.aborted)
@@ -4431,6 +4477,7 @@ export function registerChatHandlers(
                     ttft: exchangeFirstTokenClock.seconds().toFixed(2),
                     elapsed: Math.max(0, (Date.now() - startTime) / 1000).toFixed(1),
                     ...remoteMetricFields(),
+                    ...exchangePassFields(),
                   },
                 });
               }
@@ -4473,6 +4520,7 @@ export function registerChatHandlers(
               ? allGeneratedContent.length + 2
               : 0;
             clientToolCallBuffering = false;
+            clientToolMarkupBuffering = false;
             clientSideThinkParsing = false;
             clientSideThinkHoldback = "";
             cumulativeTokenOffset += iterationTokenCount; // Save completed iteration tokens for cumulative total
@@ -4580,6 +4628,7 @@ export function registerChatHandlers(
             seenResponsesApiEvents.clear();
             lastFinishReason = undefined; // Reset for next iteration
             clientToolCallBuffering = false;
+            clientToolMarkupBuffering = false;
             clientSideThinkParsing = false;
             clientSideThinkHoldback = "";
             receivedToolCalls = [];
@@ -4685,16 +4734,8 @@ export function registerChatHandlers(
           } catch (_) {}
         }
 
-        // Calculate final metrics — use generation-only time for t/s, fallback to wall clock
+        // The exchange wall clock includes work outside token generation.
         const totalTime = (Date.now() - startTime) / 1000;
-        const genTimeSec = generationMs > 0 ? generationMs / 1000 : 0;
-        const wallTimeSec =
-          firstTokenTime && lastTokenTime && lastTokenTime > firstTokenTime
-            ? (lastTokenTime - firstTokenTime) / 1000
-            : firstTokenTime
-              ? (Date.now() - firstTokenTime) / 1000
-              : totalTime;
-        const finalGenSec = genTimeSec > 0.05 ? genTimeSec : wallTimeSec;
         // Use cumulative total across all tool iterations (server restarts completion_tokens per request)
         const serverDecodeSummary = summarizeServerDecodePasses([
           ...completedServerDecodePasses,
@@ -4705,8 +4746,6 @@ export function registerChatHandlers(
           remoteSummary ? (remoteSummary.outputTokens ?? 0) :
           serverDecodeSummary?.outputTokens ??
           (cumulativeTokenOffset + iterationTokenCount);
-        const cumulativeDecodeTps =
-          finalGenSec > 0 ? totalTokenCount / finalGenSec : 0;
         // Progressive streams have credible cumulative delta timing even when
         // the last rolling window covers only a short post-tool answer tail.
         // Buffered answer passes are the opposite: their cumulative rate is an
@@ -4716,15 +4755,15 @@ export function registerChatHandlers(
           remoteSummary ? (remoteSummary.tokensPerSecond ?? 0) :
           serverDecodeSummary?.tokensPerSecond ??
           selectFinalDecodeTps({
-            cumulativeTps: cumulativeDecodeTps,
+            tokenCount: totalTokenCount,
+            generationMs,
             rollingTps: liveTpsHistory,
             lastRollingTps: liveTps,
           });
         const decodeMetricSource = remoteSummary
           ? remoteSummary.outputTokens === undefined ? "unavailable" : "remote-request"
-          : serverDecodeSummary ? "server" : "client";
-        const finalTpsLabel = remoteSummary?.outputTokens === undefined && isRemote
-          ? "—" : finalTps.toFixed(1);
+          : serverDecodeSummary ? "server" : finalTps > 0 ? "client" : "unavailable";
+        const finalTpsLabel = decodeMetricSource === "unavailable" ? "—" : finalTps.toFixed(1);
         // First exchange token, excluding initial health/message preparation.
         const ttft = Math.max(
           0,
@@ -4739,6 +4778,8 @@ export function registerChatHandlers(
         );
         const finalPrefillRates = footerPrefillRates(ttft);
         const finalPassPpSpeed = calculatePrefillTps({ prefillUsage: currentPrefillUsage });
+        // Before the exchange totals overwrite this request's own counts below.
+        const finalExchangePasses = exchangePassFields();
 
         // Release any withheld tail before the final content is assembled.
         flushToolTagHoldback();
@@ -4882,6 +4923,7 @@ export function registerChatHandlers(
           ttft: ttft.toFixed(2),
           totalTime: totalTime.toFixed(1),
           ...remoteMetricFields(),
+          ...finalExchangePasses,
         });
         if (collectedToolStatuses.length > 0) {
           assistantMessage.toolCallsJson = JSON.stringify(
@@ -5090,6 +5132,7 @@ export function registerChatHandlers(
                 ttft: ttft.toFixed(2),
                 totalTime: totalTime.toFixed(1),
                 ...remoteMetricFields(),
+                ...finalExchangePasses,
               },
             });
           }
@@ -5255,6 +5298,7 @@ export function registerChatHandlers(
             ttft: abortTtft.toFixed(2),
             totalTime: abortTotalTime.toFixed(1),
             ...remoteMetricFields(),
+            ...exchangePassFields(),
           };
 
           // Persist metricsJson to DB so reloading the chat shows real stats

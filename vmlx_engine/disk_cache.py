@@ -905,6 +905,12 @@ class DiskCacheManager:
                                     kv.keys, kv.values = state[0], state[1]
                                     kv.offset = int(meta_state[0]) if meta_state else 0
                                 cache.append(kv)
+                            elif c in ("Fp8KVCache", "RotatingFp8KVCache"):
+                                from .cache.fp8_kv_cache import Fp8KVCache, RotatingFp8KVCache, install_fp8_sdpa_hook
+
+                                install_fp8_sdpa_hook()
+                                cls_fp8 = RotatingFp8KVCache if c == "RotatingFp8KVCache" else Fp8KVCache
+                                cache.append(cls_fp8.from_state(state, meta_state))
                             elif c == "MiniMaxM3SparseCache":
                                 if not isinstance(state, (tuple, list)) or len(state) != 3:
                                     logger.warning(
@@ -1463,10 +1469,11 @@ class DiskCacheManager:
             # accepts older widened files through their dtype metadata.
             # GLM keeps its one-array-at-a-time detachment below because its
             # expanded MLA state can exhaust the remaining Metal headroom.
-            glm_typed_payload = {
-                "Glm5KDACache",
-                "Glm5MLACache",
-            }.issubset(set(cache_classes))
+            glm_typed_payload = (
+                {"Glm5KDACache", "Glm5MLACache"}.issubset(set(cache_classes))
+                or "ErnieLayerCache" in cache_classes
+                or "HyV4LayerCache" in cache_classes
+            )
             bitcast_dtypes = {
                 key: "bfloat16"
                 for key, value in cache_data_flat.items()

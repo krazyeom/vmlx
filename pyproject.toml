@@ -4,14 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vmlx"
-version = "1.6.84"
+version = "1.6.88"
 description = "MLX inference server for Apple Silicon — Text, Image, Video & Audio generation"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11,<3.15"
 authors = [
     {name = "Jinho Jang", email = "eric@jangq.ai"},
-    {name = "krazyeom"}
+    {name = "krazyeom"},
+    {name = "hornsan1"},
+]
+maintainers = [
+    {name = "Jinho Jang", email = "eric@jangq.ai"},
+    {name = "hornsan1"},
 ]
 keywords = ["llm", "mlx", "apple-silicon", "vllm", "inference", "transformers"]
 classifiers = [
@@ -34,12 +39,10 @@ dependencies = [
     # cannot run there.
     "mlx>=0.32.3; sys_platform == 'darwin'",
     "mlx>=0.29.0; sys_platform != 'darwin'",
-    "mlx-lm>=0.31.3",  # 0.31.3 is the release-bundle floor for current JANG
-                       # families: ArraysCache.lengths/advance, SequenceStateMachine,
-                       # LRUPromptCache, native Gemma 4 text MoE, and the baseline
-                       # model registry that vMLX patches with bailing_hybrid for
-                       # Ling. The release app separately pins a compatible
-                       # MLX-Audio build in panel/scripts/bundle-python.sh.
+    # Prefix cache persistence uses the split state/meta_state cache contract.
+    # mlx-lm 0.32 replaced it with a different state and restoration format.
+    # Keep pip installs on the compatible series until the cache codec migrates.
+    "mlx-lm>=0.31.3,<0.32",
     # Native-MTP target verification can opt into dflash-mlx's Apache-2.0
     # four-row affine q4 Metal kernel on M5/G17 with DFLASH_VERIFY_QMM=1.
     # Stock MLX remains the default; all other shapes/hardware retain it too.
@@ -98,7 +101,7 @@ dependencies = [
     # promotion from optional [mxtq] to a hard dependency. The PyPI package
     # is named `jang` (not `jang-tools` — that's the local repo dir name);
     # `import jang_tools` works because that's the package import name.
-    "jang>=2.5.52",
+    "jang>=2.5.53",
     # PyTorch — REQUIRED for Nemotron-3-Nano-Omni multimodal dispatch.
     # `jang_tools.nemotron_omni_chat._import_torch()` lazy-imports torch on
     # the FIRST image / audio / video request to an Omni bundle; without
@@ -147,7 +150,7 @@ ui = [
 # pinning `vmlx[mxtq]` in their requirements; the real install is now a
 # hard dependency above so plain `pip install vmlx` works for all bundles.
 mxtq = [
-    "jang>=2.5.52",
+    "jang>=2.5.53",
 ]
 dev = [
     "pytest>=7.0.0",
@@ -200,7 +203,7 @@ audio = [
 # (intentionally same pin) so `pip install vmlx[jang]` is a
 # friendly alias. Pin tracks the hard dep above — bump in lockstep.
 jang = [
-    "jang>=2.5.52",
+    "jang>=2.5.53",
 ]
 # Image generation dependencies (Flux, Z-Image-Turbo via mflux)
 image = [
@@ -235,6 +238,9 @@ vmlx_engine = [
     "chat_templates/*.jinja",
     "config/*.yaml",
     "metal/*.metal",
+    "models/inkling2/LICENSE.mlx-vlm",
+    "models/inkling2/UPSTREAM.md",
+    "models/minimax_m3/kernels/*.metal",
     "metal/third_party/*/LICENSE",
     "metal/third_party/*/NOTICE",
     "native_mtp_examples/*.md",
@@ -275,7 +281,7 @@ constraint-dependencies = [
     "mlx-audio==0.5.8; sys_platform == 'darwin'",
 ]
 
-# Pin the JANG source for reproducible runtime and quantization tools (jangq main with the DeepSeek-V4.1 runtime:
-# #30, #32, #33 cleanup, #34 sampled-noise fix, #36 decode kernels).
+# Pin the reviewed JANG runtime: DeepSeek-V4.1 prefill trimming, exact DSpark
+# prefix snapshots, runtime naming cleanup, and rotating-cache API compatibility.
 [tool.uv.sources]
-jang = { git = "https://github.com/jjang-ai/jangq.git", rev = "aa6106f8e6cb9c34831a0686e0287650beff1d5a", subdirectory = "jang-tools" }
+jang = { git = "https://github.com/jjang-ai/jangq.git", rev = "44f84d1347a3692cc2d8ec61e8223535f7b99791", subdirectory = "jang-tools" }

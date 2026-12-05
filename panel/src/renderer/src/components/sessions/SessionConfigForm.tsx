@@ -7,15 +7,11 @@ import { QWEN38_27B_DFLASH2_REPO, isQwen38Dense27b } from '../../../../shared/df
 import { Modal } from '../ui/Modal'
 import { useTranslation } from '../../i18n'
 import {
-  cacheControlUpdatesForBlockDiskToggle,
-  cacheControlUpdatesForDiskToggle,
-  resolveCacheControlPolicy,
+  cacheControlUpdatesForRamToggle,
+  cacheControlUpdatesForSsdToggle,
+  resolveSimpleCacheTier,
   type CacheControlUpdate,
 } from '../../../../shared/cacheControlPolicy'
-import {
-  pagedCacheControlsState,
-  resolvePagedCacheCapacity,
-} from '../../../../shared/cacheCapacityDisplay'
 import { isLagunaMixedSwaTurboQuantEffective } from '../../../../shared/lagunaCachePolicy'
 import { normalizeMcpPolicyList } from '../../../../shared/mcpPolicy'
 import { canonicalizeToolParserId, describeDetectedToolParser } from '../../../../shared/toolParserAliases'
@@ -32,6 +28,7 @@ import {
 } from '../../../../shared/detectedFamilyNames'
 import { isRuntimeVideoCapable } from '../../../../shared/videoCapableFamilies'
 import { computeEffectiveJit, isJitSuppressedByRuntime, resolveRequestedJit } from '../../../../shared/jitPolicy'
+import { isFp8KvCacheCompatible, isFp8KvCacheEffective, normalizeFp8KvCacheMode } from '../../../../shared/fp8KvCachePolicy'
 import { isMixedSwaBundle } from '../../../../shared/storedKvQuantPolicy'
 export interface SessionConfig {
   host: string
@@ -56,6 +53,7 @@ export interface SessionConfig {
   maxCacheBlocks: number
   kvCacheQuantization: string
   kvCacheGroupSize: number
+  fp8KvCache?: 'auto' | 'on' | 'off'
   // Nemotron-Omni multimodal backend. 'stage1' = bit-exact PyTorch+MPS
   // bridge (default, slower). 'stage2' = native MLX RADIO + Parakeet,
   // ~15–21× faster encoders + ~82 tok/s decode (the JANGQ-AI banner
@@ -88,6 +86,7 @@ export interface SessionConfig {
   useBundledDflash2?: boolean
   /** Use a DSpark drafter shipped inside the model bundle (<bundle>/dspark). Unset = the bundle's measured default. */
   useBundledDspark?: boolean
+  dfly2FastVerify?: boolean
   numDraftTokens: number
   nativeMtpMode?: 'adaptive' | 'off' | 'auto' | 'deterministic'
   lilicorrMode?: 'adaptive' | 'off'
@@ -166,6 +165,7 @@ export const DEFAULT_CONFIG: SessionConfig = {
   maxCacheBlocks: 4097,
   kvCacheQuantization: 'auto',
   kvCacheGroupSize: 64,
+  fp8KvCache: 'auto',
   omniBackend: 'stage1',
   enableDiskCache: false,
   diskCacheMaxGb: 10,
@@ -236,6 +236,7 @@ export const RESET_CONFIG = {
   ...DEFAULT_CONFIG,
   blockDiskCacheMaxGb: undefined,
   useBundledDspark: undefined,
+  dfly2FastVerify: undefined,
   enableAutoToolChoice: undefined,
   modelFamily: undefined,
   idleTimeoutSoftMin: undefined,
@@ -268,9 +269,9 @@ export const MODEL_FAMILY_OVERRIDE_NAMES: string[] = [
   'gemma', 'gemma3', 'gemma3_text', 'gemma4', 'gemma4_text', 'medgemma',
   'phi4', 'phi4_reasoning', 'phi4_multimodal', 'phi3',
   'nemotron', 'nemotron_h', 'cohere', 'granite', 'granitemoehybrid', 'lfm2',
-  'minimax', 'kimi', 'kimi_k25', 'ling', 'zaya', 'zaya1_vl', 'mimo_v2',
-  'hy_v3', 'step', 'step_vl', 'step3p7', 'hermes', 'mamba', 'jamba',
-  'openpangu_v2',
+  'minimax', 'minicpm', 'kimi', 'kimi_k25', 'ling', 'zaya', 'zaya1_vl', 'mimo_v2',
+  'hy_v3', 'hy_v4_flash', 'step', 'step_vl', 'step3p7', 'hermes', 'mamba', 'jamba',
+  'openpangu_v2', 'ernie5_5', 'inkling2_loop',
 ]
 
 
@@ -315,6 +316,10 @@ interface SessionConfigFormProps {
   detectedEnableAutoToolChoice?: boolean
   /** True for JANGTQ/MXTQ models whose live TurboQuant KV cache cannot be mx.compile traced */
   detectedIsTurboQuant?: boolean
+  /** True when config.json / safetensors headers declare calibrated FP8 KV scales */
+  detectedFp8AttentionKv?: boolean
+  /** Header/config-detected FP8/mixed weight quantization scheme */
+  detectedFp8WeightScheme?: string
   /** True for VLM/MLLM models detected from config/capabilities */
   detectedIsMultimodal?: boolean
   /** True when a model has media metadata but must use the text runtime */
@@ -349,7 +354,7 @@ interface SessionConfigFormProps {
   modelPath?: string
 }
 
-export function SessionConfigForm({ config, onChange, onReset, detectedCacheType, detectedCacheSubtype, detectedFamily, detectedArchitectureHints, detectedNativeGlmSsd, detectedToolParser, detectedReasoningParser, detectedEnableAutoToolChoice, detectedIsTurboQuant, detectedIsMultimodal, detectedForceTextOnly, detectedRuntimeModalities, liveRuntimeModalities, detectedMaxContext, detectedNativeMtp, modelType, imageMode, sessionId, modelIdentity, modelPath }: SessionConfigFormProps) {
+export function SessionConfigForm({ config, onChange, onReset, detectedCacheType, detectedCacheSubtype, detectedFamily, detectedArchitectureHints, detectedNativeGlmSsd, detectedToolParser, detectedReasoningParser, detectedEnableAutoToolChoice, detectedIsTurboQuant, detectedFp8AttentionKv, detectedFp8WeightScheme, detectedIsMultimodal, detectedForceTextOnly, detectedRuntimeModalities, liveRuntimeModalities, detectedMaxContext, detectedNativeMtp, modelType, imageMode, sessionId, modelIdentity, modelPath }: SessionConfigFormProps) {
   const { t } = useTranslation()
   const isImage = modelType === 'image'
   const isImageEdit = isImage && (imageMode === 'edit' || config.imageMode === 'edit')
@@ -364,6 +369,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   })
 
   const [showCachingHelp, setShowCachingHelp] = useState(false)
+  const [showFp8KvHelp, setShowFp8KvHelp] = useState(false)
   // Clearing the SSD cache for THIS session. The engine owns the block store
   // while it is running, so this goes through the engine rather than deleting
   // files underneath it; the button says so when the session is stopped.
@@ -413,8 +419,6 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   const dsv4Active = normalizedEffectiveFamily === 'deepseek-v4'
   const glmSingleActive = isGlmSingleActiveFamily(normalizedDetectedFamily)
   const m3Active = normalizedDetectedFamily === 'minimax_m3'
-  const hy3Active = normalizedDetectedFamily === 'hy_v3' || normalizedDetectedFamily === 'hy3'
-  const openPanguExactTypedCache = normalizedDetectedFamily === 'openpangu_v2'
   const nativeGlmSsdActive = usesGlmNativeSsdPool({
     family: normalizedDetectedFamily, nativeGlmSsd: detectedNativeGlmSsd,
     isMultimodal: detectedIsMultimodal, forceTextOnly: detectedForceTextOnly,
@@ -458,9 +462,10 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     return () => { alive = false }
   }, [bundlePath, qwen38Dense27b, isImage])
   const bundledDflash2 = dflash2Drafters.find(d => d.bundled) || null
-  // DSpark drafter shipped inside the bundle (<bundle>/dspark: MiniCPM-V-4.7, Naive N0.5); `default` is the bundle's
-  // measured stamp, used until the user sets the checkbox.
-  const [bundledDspark, setBundledDspark] = useState<{ name: string; path: string; default: boolean } | null>(null)
+  // DSpark drafter shipped inside the bundle (<bundle>/dspark: MiniCPM-V-4.7, Naive N0.5, MiniMax-M3.1, DeepSeek-V4.1);
+  // `default` is on whenever the bundle ships one, used until the user sets the checkbox; `textLane`: MiniMax-M3 /
+  // M3.1 and DeepSeek-V4.1.
+  const [bundledDspark, setBundledDspark] = useState<{ name: string; path: string; default: boolean; textLane?: boolean; method?: 'dspark' | 'dfly2' } | null>(null)
   useEffect(() => {
     setBundledDspark(null)
     if (isImage || !bundlePath) return
@@ -468,7 +473,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     const api = (window as any).api?.models
     if (typeof api?.dsparkDrafter !== 'function') return
     api.dsparkDrafter(bundlePath)
-      .then((found: unknown) => { if (alive) setBundledDspark((found as { name: string; path: string; default: boolean } | null) || null) })
+      .then((found: unknown) => { if (alive) setBundledDspark((found as { name: string; path: string; default: boolean; textLane?: boolean; method?: 'dspark' | 'dfly2' } | null) || null) })
       .catch(() => { /* advisory only */ })
     return () => { alive = false }
   }, [bundlePath, isImage])
@@ -476,16 +481,21 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   const effectiveDraftModel = config.speculativeModel || (bundledDflash2Active ? bundledDflash2!.path : '')
   const selectedDflash2 = useDflash2Selection(effectiveDraftModel)
   const dflash2Speculative = selectedDflash2 || (!config.speculativeModel && bundledDflash2Active)
-  // Mirrors sessions.ts: an explicit or DFlash2 draft model takes precedence over the bundled DSpark drafter.
-  const dsparkOverridden = !!config.speculativeModel || dflash2Speculative
+  // Mirrors sessions.ts: an explicit or DFlash2 draft model takes precedence over the bundled DSpark drafter (not on
+  // the DSV4 family, whose engine drops an external draft model and keeps DeepSeek-V4.1's own draft).
+  const dsparkOverridden = !dsv4Active && (!!config.speculativeModel || dflash2Speculative)
   const dsparkActive = !!bundledDspark && (config.useBundledDspark ?? bundledDspark.default) && !dsparkOverridden
-  const nativeSpeculativeCache = dflash2Speculative || dsparkActive
+  // MiniCPM-V-4.7 drafts on the single-request lane (batching off, native speculative cache policy). MiniMax-M3 /
+  // M3.1 and DeepSeek-V4.1 draft on the engine's single-sequence lane: the checkbox only selects --dspark, batching
+  // and the cache stack stay as configured.
+  const dsparkSingleRequest = dsparkActive && !bundledDspark?.textLane
+  const nativeSpeculativeCache = dflash2Speculative || dsparkSingleRequest
   const singleActiveControls = dsv4Active || glmSingleActive || nativeSpeculativeCache
   const hybridCacheActive =
     detectedCacheType === 'hybrid' ||
     detectedCacheType === 'mamba' ||
     detectedCacheType === 'rotating_kv'
-  const effectiveContinuousBatching = dsv4Active ? true : dflash2Speculative || dsparkActive ? false : config.continuousBatching
+  const effectiveContinuousBatching = dsv4Active ? true : dflash2Speculative || dsparkSingleRequest ? false : config.continuousBatching
   const batchingOff = !effectiveContinuousBatching
   const effectivelyNoBatching = batchingOff
   const effectivePrefixCacheEnabled = config.enablePrefixCache
@@ -502,6 +512,19 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
       !!config.kvCacheQuantization &&
       config.kvCacheQuantization !== 'auto',
   })
+  const fp8KvCompatible = isFp8KvCacheCompatible({
+    mode: config.fp8KvCache,
+    family: normalizedEffectiveFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv,
+  })
+  const fp8KvMode = normalizeFp8KvCacheMode(config.fp8KvCache)
+  const fp8KvActive = isFp8KvCacheEffective({
+    mode: config.fp8KvCache,
+    family: normalizedEffectiveFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv,
+  })
   const jitSuppressedByRuntime = isJitSuppressedByRuntime({
     isMultimodal: multimodalActive,
     flashMoeActive,
@@ -510,6 +533,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     m3Active,
     zayaCcaActive,
     turboQuantActive,
+    fp8KvActive,
     lagunaMixedSwaTurboQuantActive,
     hybridCacheActive,
   })
@@ -518,14 +542,9 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     cacheSubtype: detectedCacheSubtype,
     architectureHints: detectedArchitectureHints,
   })
-  const isMambaCache =
-    detectedCacheType === 'mamba' ||
-    detectedCacheType === 'hybrid' ||
-    detectedCacheType === 'rotating_kv'
-  // Same question as mixedSwaCacheActive below; both were hand-copied
-  // three-condition chains. One detector now answers it.
+  // One detector answers the mixed-SWA question (it was a hand-copied
+  // three-condition chain before).
   const mixedSwaBlockDiskOnlySupported = mixedSwaBundle
-  const stepMixedSwaBlockDiskOnly = detectedCacheSubtype === 'step3p7_full_sliding_kv'
   const architectureBlockDiskOnlySupported =
     (detectedCacheType === 'mamba' ||
       detectedCacheType === 'hybrid' ||
@@ -534,83 +553,28 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
       dsv4Active) &&
     !zayaCcaActive &&
     !exactTypedPromptDiskCache
-  const normalizedModelIdentity = (modelIdentity || '').toLowerCase()
-  const bonsaiActive = normalizedModelIdentity.includes('bonsai')
-  const qwenHybridTqActive = isMambaCache && (normalizedDetectedFamily || '').startsWith('qwen')
-  const qwenFullTqActive = !isMambaCache && (normalizedDetectedFamily || '').startsWith('qwen')
-  // step3p7_full_sliding_kv belongs here too. It is already listed as
-  // mixed-SWA in mixedSwaBlockDiskOnlySupported above and in the shared
-  // storedKvQuantPolicy subtype set, and the ENGINE classifies it as mixed-SWA
-  // (mllm_scheduler's detector returns true for it alongside mixed_swa_kv).
-  // Omitting it here alone made the cache codec badge read a generic "AUTO"
-  // with the engine-native description, for a family the rest of the app —
-  // and the engine — treats as mixed-SWA. Display-only, but display-only is
-  // exactly where a wrong label goes unnoticed.
-  const mixedSwaCacheActive = mixedSwaBundle
   // No detected family may force the retired RAM tier back on. ZAYA remains an
   // explicit SSD-reconstruction gap until its CCA companion state is restorable;
   // the UI says that directly instead of silently showing a forced RAM toggle.
   const architectureRequiresPagedCache = false
   const zayaSsdReuseUnavailable = zayaCcaActive && !batchingOff && !prefixOff
   const cacheControlState = {
-    nativeSpeculativeCache: dflash2Speculative || dsparkActive,
+    nativeSpeculativeCache: dflash2Speculative || dsparkSingleRequest,
+    nativeRamCache: dsparkSingleRequest && normalizedDetectedFamily === 'lyber-hy4',
     continuousBatching: effectiveContinuousBatching,
     enablePrefixCache: effectivePrefixCacheEnabled,
     usePagedCache: exactTypedPromptDiskCache ? false : config.usePagedCache,
-    enableDiskCache: dsv4Active || dflash2Speculative || dsparkActive ? false : !!diskControls.enableDiskCache,
-    enableBlockDiskCache: dflash2Speculative || dsparkActive ? config.enableBlockDiskCache !== false : exactTypedPromptDiskCache ? false : !!diskControls.enableBlockDiskCache,
+    enableDiskCache: dsv4Active || dflash2Speculative || dsparkSingleRequest ? false : !!diskControls.enableDiskCache,
+    enableBlockDiskCache: dflash2Speculative || dsparkSingleRequest ? config.enableBlockDiskCache !== false : exactTypedPromptDiskCache ? false : !!diskControls.enableBlockDiskCache,
     architectureRequiresPagedCache,
     architectureSupportsBlockDiskOnly: architectureBlockDiskOnlySupported,
   }
-  const cachePolicy = resolveCacheControlPolicy(cacheControlState)
-  const effectiveUsePagedCache = cachePolicy.effectiveUsePagedCache
-  const blockDiskOnly = cachePolicy.blockDiskCacheChecked && !effectiveUsePagedCache
-  const effectivePagedCacheBlockSize = dsv4Active ? DSV4_PAGED_CACHE_BLOCK_SIZE : config.pagedCacheBlockSize
-  const pagedCacheUiState = pagedCacheControlsState(effectiveUsePagedCache, blockDiskOnly)
-  // The shared module still owns the ARITHMETIC (and its English sentence, which
-  // the main process reuses in error messages); the renderer owns the wording so
-  // this sentence localizes like every other label around it. Live-caught: with
-  // the app in Korean this line and the Metal wired-limit note were the only
-  // prose left in English on the whole form.
-  const pagedCapacity = resolvePagedCacheCapacity({
-    blockSize: effectivePagedCacheBlockSize,
-    maxBlocks: config.maxCacheBlocks,
-    defaultBlockSize: DEFAULT_CONFIG.pagedCacheBlockSize,
-    defaultMaxBlocks: DEFAULT_CONFIG.maxCacheBlocks,
-  })
-  // A SEPARATE key, not string surgery on the localized sentence. The previous
-  // version took the paged text above and swapped the English phrase naming
-  // in-memory capacity for one naming the SSD block index. That is a no-op in
-  // every non-English locale, so block-disk-only mode mislabelled the SSD block
-  // index as RAM capacity everywhere except English.
-  const effectiveBlockDiskCapacityText = t('sessions.config.blockDiskCapacity', {
-    blockSize: pagedCapacity.blockSize,
-    usableBlocks: pagedCapacity.usableBlocks,
-    maxBlocks: pagedCapacity.maxBlocks,
-    tokens: pagedCapacity.capacityTokens.toLocaleString(),
-  })
-  // One production representation: preserve the loaded architecture's native
-  // cache state and add no generic stored codec. Persisted stale values are
-  // migrated by the main process; the renderer never echoes them as effective.
-  const effectiveStoredCacheQuantization = 'auto'
-  const liveCacheCodecLabel = openPanguExactTypedCache
-    ? t('sessions.config.codecOpenPangu')
-    : dsv4Active
-      ? t('sessions.config.codecDsv4')
-      : m3Active
-        ? t('sessions.config.codecM3')
-        : hy3Active
-            ? t('sessions.config.codecHy3')
-            : mixedSwaCacheActive
-              ? t('sessions.config.codecMixedSwa')
-              : qwenFullTqActive
-                ? t('sessions.config.codecQwenFull')
-              : qwenHybridTqActive
-                ? bonsaiActive
-                  ? t('sessions.config.codecBonsaiHybrid')
-                  : t('sessions.config.codecQwenHybrid')
-              : t('sessions.config.codecEngineNative')
-  const liveCacheCodecBadge = 'NATIVE · GENERIC TQ OFF'
+  // The two user-facing cache choices (SSD cache, RAM cache) over the saved keys. openPangu / native GLM keep their
+  // exact typed prompt store as the SSD choice; DFlash2 / DSpark single-request lanes own only an SSD store.
+  const cacheLane = { exactTypedPromptDiskCache }
+  const simpleCacheTier = resolveSimpleCacheTier(cacheControlState, cacheLane)
+  const ssdCacheToggleDisabled = batchingOff && !nativeSpeculativeCache
+  const ramCacheToggleDisabled = (batchingOff && !cacheControlState.nativeRamCache) || (!simpleCacheTier.ramOn && !simpleCacheTier.ramAvailable)
   const concurrency = resolveGlmConcurrencyControls(normalizedDetectedFamily, config)
   const effectiveMaxNumSeqs = dsv4Active ? 1 : concurrency.maxNumSeqs!
   const effectivePrefillBatchSize = dsv4Active ? 1 : concurrency.prefillBatchSize!
@@ -628,7 +592,6 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   const nativeMtpDetected = detectedNativeMtp !== undefined
   const nativeMtpSupported = !!detectedNativeMtp?.supported
   const omniBackendVisible = normalizedDetectedFamily === 'nemotron-h' && !nemotronImageOnly && multimodalActive && config.isMultimodal !== false && !effectiveSmeltActive
-  const nativeOmniStage1 = omniBackendVisible && (config.omniBackend || 'stage1') === 'stage1'
   // Legacy 'auto'/'deterministic' rows display as the mode they will launch as.
   const nativeMtpMode = resolveNativeMtpMode({
     mode: nativeMtpSessionChoice(config, detectedNativeMtp?.adapter),
@@ -795,6 +758,13 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             : t('sessions.config.bundledDflash2Available', { name: bundledDflash2.name })} />
         </div>
       )}
+      {bundledDspark?.method === 'dfly2' && !bundledDflash2 && (
+        <div data-vmlx-section="bundled-dfly2-notice">
+          <InfoNote text={dsparkActive
+            ? t('sessions.config.bundledDfly2Active', { name: bundledDspark.name })
+            : t('sessions.config.bundledDfly2Available', { name: bundledDspark.name })} />
+        </div>
+      )}
       {qwen38Dense27b && !bundledDflash2 && !dflash2Speculative && (
         <div data-vmlx-section="qwen38-dflash2-notice">
           <IncompatWarning text={dflash2Drafters.length > 0
@@ -805,7 +775,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
       {/* Product-wide cache contract: the retained paged-RAM tier is locked off
           and SSD is authoritative. Keep this visible outside the collapsed
           section so users can confirm the launched memory policy at a glance. */}
-      {!isImage && <InfoNote text={t(dflash2Speculative || dsparkActive ? 'sessions.config.nativeDflashCacheNote' : 'sessions.config.ramCacheTradeoffNotice', { runtime: dsparkActive ? 'DSpark' : 'DFlash2' })} />}
+      {!isImage && <InfoNote text={t(nativeSpeculativeCache && !cacheControlState.nativeRamCache ? 'sessions.config.nativeDflashCacheNote' : 'sessions.config.ramCacheTradeoffNotice', { runtime: dsparkSingleRequest ? 'DSpark' : 'DFlash2' })} />}
 
       {/* Server Settings */}
       <Section title={t('sessions.config.serverSettings')} sectionKey="server" expanded={expandedSections.server} onToggle={() => toggleSection('server')}>
@@ -1022,14 +992,14 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             : t('sessions.config.continuousBatchingTooltip')}
           checked={effectiveContinuousBatching}
           onChange={v => onChange('continuousBatching', v)}
-          disabled={dsv4Active || dflash2Speculative || dsparkActive}
+          disabled={dsv4Active || dflash2Speculative || dsparkSingleRequest}
         />
         {!singleActiveControls && <PerformanceHint text={t('sessions.config.continuousBatchingHint')} />}
         {dsv4Active && <InfoNote text={t('sessions.config.dsv4BatchPathNote')} />}
-        {!effectiveContinuousBatching && !dflash2Speculative && !dsparkActive && effectivePrefixCacheEnabled && (
+        {!effectiveContinuousBatching && !dflash2Speculative && !dsparkSingleRequest && effectivePrefixCacheEnabled && (
           <InfoNote text={t('sessions.config.cacheFlagsOmittedNote')} />
         )}
-        {!effectiveContinuousBatching && !dflash2Speculative && !dsparkActive && (
+        {!effectiveContinuousBatching && !dflash2Speculative && !dsparkSingleRequest && (
           <InfoNote text={t('sessions.config.batchingOffDisablesNote')} />
         )}
         <InfoNote text={t('sessions.config.metalWiredLimitHelp')} />
@@ -1050,158 +1020,21 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
         </div>
       </Modal>}
 
-      {/* Prefix Cache — SSD blocks and architecture-native stored representation. */}
+      {/* Prefix Cache: two choices, SSD cache and RAM cache, each with one max-percent number. */}
       <Section title={t('sessions.config.prefixCache')} sectionKey="prefixCache" expanded={expandedSections.prefixCache} onToggle={() => toggleSection('prefixCache')} hidden={isImage}>
         {!effectivelyNoBatching && <PerformanceHint text={t('sessions.config.prefixCacheHint')} />}
-        {dsv4Active && <InfoNote text={t('sessions.config.dsv4PrefixReuseNote')} />}
-        {openPanguExactTypedCache && <InfoNote text={t('sessions.config.openPanguTypedCacheNote')} />}
-        {nativeGlmSsdActive && !dflash2Speculative && <div data-vmlx-section="nativeGlmSsd"><InfoNote text={t('sessions.config.glmNativeSsdNote')} /></div>}
-        {batchingOff && !dflash2Speculative && !dsparkActive && <IncompatWarning text={t('sessions.config.prefixCacheRequiresBatching')} />}
-        <CheckField label={t('sessions.config.enablePrefixCache')} tooltip={t('sessions.config.enablePrefixCacheTooltip')} checked={effectivePrefixCacheEnabled} onChange={v => onChange('enablePrefixCache', v)} disabled={nativeSpeculativeCache} />
-        {!nativeGlmSsdActive && !dsv4Active && !blockDiskOnly && !cachePolicy.legacyDiskCacheChecked && effectivePrefixCacheEnabled && (
-          <>
-            {openPanguExactTypedCache && <InfoNote text={t('sessions.config.openPanguMemoryAwareNote')} />}
-            <CheckField label={t('sessions.config.legacyEntryCountCache')} tooltip={t('sessions.config.legacyEntryCountCacheTooltip')} checked={exactTypedPromptDiskCache ? false : config.noMemoryAwareCache} onChange={v => onChange('noMemoryAwareCache', v)} disabled={exactTypedPromptDiskCache} />
-            {!dsv4Active && !exactTypedPromptDiskCache && config.noMemoryAwareCache ? (
-              <>
-                <InfoNote text={t('sessions.config.legacyModeActiveNote')} />
-                <SliderField settingKey="prefixCacheSize"
-                  label={t('sessions.config.maxCacheEntries')}
-                  tooltip={t('sessions.config.maxCacheEntriesTooltip')}
-                  value={config.prefixCacheSize}
-                  onChange={v => onChange('prefixCacheSize', v)}
-                  min={1}
-                  max={10000}
-                  step={10}
-                  defaultValue={DEFAULT_CONFIG.prefixCacheSize}
-                  allowUnlimited
-                  unlimitedValue={0}
-                  unlimitedLabel={t('sessions.config.defaultWithValue', { n: 100 })}
-                />
-                <SliderField settingKey="prefixCacheMaxBytes"
-                  label={t('sessions.config.prefixCacheMaxBytes')}
-                  tooltip={t('sessions.config.prefixCacheMaxBytesTooltip')}
-                  value={Math.floor((config.prefixCacheMaxBytes || 0) / (1024 * 1024))}
-                  onChange={v => onChange('prefixCacheMaxBytes', v * 1024 * 1024)}
-                  min={0}
-                  max={32768}
-                  step={256}
-                  defaultValue={0}
-                  allowUnlimited
-                  unlimitedValue={0}
-                  unlimitedLabel={t('sessions.cache.unlimited')}
-                />
-              </>
-            ) : (
-              <>
-                {effectiveUsePagedCache && (
-                  <IncompatWarning text={t('sessions.config.pagedCacheMemoryIgnored')} />
-                )}
-                <SliderField settingKey="cacheMemoryMb"
-                  label={t('sessions.config.cacheMemoryLimitMb')}
-                  tooltip={t('sessions.config.cacheMemoryLimitTooltip')}
-                  value={config.cacheMemoryMb}
-                  onChange={v => onChange('cacheMemoryMb', v)}
-                  min={256}
-                  max={65536}
-                  step={256}
-                  defaultValue={4096}
-                  allowUnlimited
-                  unlimitedValue={0}
-                  unlimitedLabel={t('sessions.config.autoDetect')}
-                  disabled={pagedCacheUiState.memoryBudgetControlsDisabled}
-                />
-                <SliderField settingKey="cacheMemoryPercent"
-                  label={t('sessions.config.cacheMemoryPercent')}
-                  tooltip={t('sessions.config.cacheMemoryPercentTooltip')}
-                  value={config.cacheMemoryPercent}
-                  onChange={v => onChange('cacheMemoryPercent', v)}
-                  min={1}
-                  max={100}
-                  step={1}
-                  defaultValue={DEFAULT_CONFIG.cacheMemoryPercent}
-                  maxInput={100}
-                  disabled={pagedCacheUiState.memoryBudgetControlsDisabled}
-                />
-                {blockDiskOnly && <IncompatWarning text={t('sessions.config.blockDiskOnlyBudgetNote')} />}
-                <SliderField settingKey="cacheTtlMinutes"
-                  label={t('sessions.config.cacheTtlMinutes')}
-                  tooltip={t('sessions.config.cacheTtlTooltip')}
-                  value={config.cacheTtlMinutes}
-                  onChange={v => onChange('cacheTtlMinutes', v)}
-                  min={1}
-                  max={120}
-                  step={5}
-                  defaultValue={30}
-                  allowUnlimited
-                  unlimitedValue={0}
-                  unlimitedLabel={t('sessions.config.noExpiration')}
-                  disabled={pagedCacheUiState.cacheTtlDisabled}
-                />
-              </>
-            )}
-
-
-          </>
-        )}
-        {dsv4Active && <InfoNote text={t('sessions.config.dsv4PagedNote')} />}
+        {batchingOff && !dflash2Speculative && !dsparkSingleRequest && <IncompatWarning text={t('sessions.config.prefixCacheRequiresBatching')} />}
         {zayaSsdReuseUnavailable && <IncompatWarning text={t('sessions.config.zayaTypedCacheNote')} />}
-        {dsv4Active && cachePolicy.blockDiskCacheChecked && <InfoNote text={blockDiskOnly
-          ? t('sessions.config.dsv4SsdOnlyNote')
-          : t('sessions.config.dsv4RamL1Note')} />}
-        {nativeOmniStage1 && cachePolicy.blockDiskCacheChecked && <div data-vmlx-section="omni-native-ssd-note"><InfoNote text={t('sessions.config.omniNativeSsdNote')} /></div>}
-        {architectureBlockDiskOnlySupported && !nativeSpeculativeCache && !nativeGlmSsdActive && !nativeOmniStage1 && !m3Active && !dsv4Active && cachePolicy.blockDiskCacheChecked && <InfoNote text={mixedSwaBlockDiskOnlySupported
-          ? stepMixedSwaBlockDiskOnly
-            ? t('sessions.config.stepSsdOnlyNote')
-            : t('sessions.config.mixedSwaSsdOnlyNote')
-          : t('sessions.config.hybridSsdOnlyNote')} />}
-        {m3Active && <InfoNote text={blockDiskOnly
-          ? t('sessions.config.m3SsdOnlyNote')
-          : t('sessions.config.m3NativeMsaNote')} />}
-        {openPanguExactTypedCache && <InfoNote text={t('sessions.config.openPanguNoPagedNote')} />}
-        {!nativeGlmSsdActive && !nativeSpeculativeCache && (effectiveUsePagedCache || cachePolicy.blockDiskCacheChecked) && (
-          <>
-            <InfoNote text={effectiveBlockDiskCapacityText} />
-            <SliderField settingKey="pagedCacheBlockSize"
-              label={t('sessions.config.blockSizeTokens')}
-              tooltip={dsv4Active
-                ? t('sessions.config.blockSizeTooltipDsv4')
-                : t('sessions.config.blockSizeTooltip')}
-              value={effectivePagedCacheBlockSize}
-              onChange={v => onChange('pagedCacheBlockSize', v)}
-              min={1}
-              max={1024}
-              step={16}
-              defaultValue={dsv4Active ? DSV4_PAGED_CACHE_BLOCK_SIZE : DEFAULT_CONFIG.pagedCacheBlockSize}
-              disabled={dsv4Active}
-            />
-            <SliderField settingKey="maxCacheBlocks"
-              label={t('sessions.config.maxCacheBlocks')}
-              tooltip={t('sessions.config.maxCacheBlocksTooltip')}
-              value={config.maxCacheBlocks}
-              onChange={v => onChange('maxCacheBlocks', v)}
-              min={2}
-              max={100000}
-              step={100}
-              defaultValue={dsv4Active ? DSV4_MAX_CACHE_BLOCKS : DEFAULT_CONFIG.maxCacheBlocks}
-              maxInput={100000}
-              allowUnlimited
-              unlimitedValue={0}
-              unlimitedLabel={t('sessions.config.defaultWithValue', {
-                n: dsv4Active ? DSV4_MAX_CACHE_BLOCKS : DEFAULT_CONFIG.maxCacheBlocks,
-              })}
-            />
-          </>
-        )}
-        {!nativeGlmSsdActive && !batchingOff && !effectiveUsePagedCache && !exactTypedPromptDiskCache && <InfoNote text={t('sessions.config.blockDiskPureSsdNote')} />}
-        <CheckField
-          label={t('sessions.cache.blockDiskCache')}
-          tooltip={t('sessions.config.blockDiskCacheTooltip')}
-          checked={cachePolicy.blockDiskCacheChecked}
-          onChange={v => applyCacheControlUpdates(cacheControlUpdatesForBlockDiskToggle(v, cacheControlState))}
-          disabled={!cachePolicy.blockDiskCacheVisible || cachePolicy.blockDiskCacheDisabled || (exactTypedPromptDiskCache && !dflash2Speculative)}
-        />
-        {cachePolicy.blockDiskCacheChecked && (
+        <div data-vmlx-control="ssd-cache" data-vmlx-state={simpleCacheTier.ssdOn ? 'on' : 'off'}>
+          <CheckField
+            label={t('sessions.config.ssdCache')}
+            tooltip={t('sessions.config.ssdCacheTooltip')}
+            checked={simpleCacheTier.ssdOn}
+            onChange={v => applyCacheControlUpdates(cacheControlUpdatesForSsdToggle(v, cacheControlState, cacheLane))}
+            disabled={ssdCacheToggleDisabled}
+          />
+        </div>
+        {simpleCacheTier.ssdOn && (
           <>
             <SliderField settingKey="blockDiskCacheMaxPercent"
               label={t('sessions.config.blockCacheMaxPercent')}
@@ -1219,7 +1052,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
               step={1}
               allowFractional
               maxInput={90}
-              defaultValue={10}
+              defaultValue={DEFAULT_BLOCK_DISK_CACHE_PERCENT}
               allowUnlimited
               unlimitedValue={0}
               unlimitedLabel={t('sessions.cache.unlimited')}
@@ -1227,18 +1060,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             {Number.isFinite(config.blockDiskCacheMaxGb) && (config.blockDiskCacheMaxGb ?? 0) > 0 && (
               <InfoNote text={t('sessions.config.blockCacheSavedGbOverride', { gb: config.blockDiskCacheMaxGb! })} />
             )}
-            {/* The engine trims ONE cache root shared by every session, so this
-                budget is a total rather than a per-session allowance. Saying so
-                here keeps the control honest: two sessions set to different
-                percentages would otherwise look independent while contending
-                over the same pool. */}
             <InfoNote text={t('sessions.config.blockCacheSharedBudgetNote')} />
-            {/* The pool spans cache ARCHITECTURES, not just sessions: typed SSM
-                companions, DSV4 composite records, rotating-SWA state and
-                multimodal blocks are all trimmed out of the same root. Someone
-                reading only the per-session note would reasonably assume their
-                DSV4 session had its own budget. */}
-            {!(dflash2Speculative && normalizedDetectedFamily === 'glm5-next') && <InfoNote text={t('sessions.config.blockCacheArchitecturePoolNote')} />}
             <div className="flex items-center gap-2 mt-1">
               <button
                 type="button"
@@ -1255,167 +1077,36 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                 <span className="text-[11px] text-muted-foreground">{ssdClearResult}</span>
               )}
             </div>
-            <div className="block" data-vmlx-setting="blockDiskCacheDir">
-              <span className="text-xs font-medium text-muted-foreground">
-                {t('sessions.config.blockCacheDirectory')}
-                <Tooltip text={t('sessions.config.blockCacheDirectoryTooltip')} />
-              </span>
-              <input
-                type="text"
-                value={config.blockDiskCacheDir || ''}
-                onChange={e => onChange('blockDiskCacheDir', e.target.value)}
-                placeholder={t('sessions.config.blockCachePlaceholder')}
-                className="cfg-input text-xs"
-              />
-            </div>
           </>
         )}
-        {batchingOff && !dflash2Speculative && !dsparkActive && <IncompatWarning text={t('sessions.config.kvQuantRequiresBatching')} />}
-        {!batchingOff && prefixOff && <IncompatWarning text={t('sessions.config.kvQuantRequiresPrefix')} />}
-        {!effectivelyNoBatching && !prefixOff && mixedSwaCacheActive && <PerformanceHint text={t('sessions.config.mixedSwaAutoHint')} />}
-        {!effectivelyNoBatching && !prefixOff && hy3Active && <PerformanceHint text={t('sessions.config.hy3AutoHint')} />}
-        {!effectivelyNoBatching && !prefixOff && qwenHybridTqActive && !mixedSwaCacheActive && <PerformanceHint text={bonsaiActive ? t('sessions.config.bonsaiHybridHint') : t('sessions.config.qwenHybridHint')} />}
-        {!effectivelyNoBatching && !prefixOff && qwenFullTqActive && <PerformanceHint text={t('sessions.config.qwenFullKvHint')} />}
-        {!effectivelyNoBatching && !prefixOff && isMambaCache && !qwenHybridTqActive && !mixedSwaCacheActive && !dsv4Active && !m3Active && !nativeOmniStage1 && !openPanguExactTypedCache && <PerformanceHint text={t('sessions.config.hybridStatefulHint')} />}
-        {!effectivelyNoBatching && dsv4Active && <PerformanceHint text={t('sessions.config.dsv4KvQuantHint')} />}
-        {!effectivelyNoBatching && m3Active && <PerformanceHint text={t('sessions.config.m3KvQuantHint')} />}
-        {!effectivelyNoBatching && openPanguExactTypedCache && <PerformanceHint text={t('sessions.config.openPanguKvQuantHint')} />}
-        {/* Live/native cache representation — automatic per architecture. */}
-        <div className="block">
-          <span className="text-xs font-medium text-muted-foreground">
-            {t('sessions.config.liveCacheCodec')}
-            <Tooltip text={t('sessions.config.liveCacheCodecTooltip')} />
-          </span>
-          <div className="cfg-input flex items-center justify-between" style={{ background: 'var(--card)', cursor: 'default' }}>
-            <span>{liveCacheCodecLabel}</span>
-            <span className="text-xs px-2 py-0.5 rounded" style={{ background: 'var(--success-bg, rgba(34,197,94,0.15))', color: 'var(--success-fg, rgb(34,197,94))' }}>
-              {liveCacheCodecBadge}
-            </span>
-          </div>
-        </div>
-        {dsv4Active && (
-          <>
-            <div className="block">
-              <span className="text-xs font-medium text-muted-foreground">
-                {t('sessions.config.nativePoolCodec')}
-                <Tooltip text={t('sessions.config.nativePoolCodecTooltip')} />
-              </span>
-              <div className="cfg-input flex items-center justify-between" style={{ background: 'var(--card)', cursor: 'default' }}>
-                <span>{t('sessions.config.dsv4PoolQuantization')}</span>
-                <span className="text-xs px-2 py-0.5 rounded" style={{ background: 'var(--success-bg, rgba(34,197,94,0.15))', color: 'var(--success-fg, rgb(34,197,94))' }}>
-                  {config.dsv4PoolQuant === true
-                    ? t('sessions.config.poolQuantOnBundle')
-                    : config.dsv4PoolQuant === false
-                      ? t('sessions.config.poolQuantOffBundle')
-                      : t('sessions.config.poolQuantEngineDefault')}
-                </span>
-              </div>
-            </div>
+        {/* DFlash2 / DSpark single-request lanes keep only their SSD store: no RAM choice exists on them. */}
+        {(!nativeSpeculativeCache || cacheControlState.nativeRamCache) && (
+          <div data-vmlx-control="ram-cache" data-vmlx-state={simpleCacheTier.ramOn ? 'on' : 'off'}>
             <CheckField
-              label={t('sessions.config.dsv4ActivationQat')}
-              tooltip={t('sessions.config.dsv4ActivationQatTooltip')}
-              checked={config.dsv4ActivationQat === true}
-              onChange={v => onChange('dsv4ActivationQat', v)}
+              label={t('sessions.config.ramCache')}
+              tooltip={t('sessions.config.ramCacheTooltip')}
+              checked={simpleCacheTier.ramOn}
+              onChange={v => applyCacheControlUpdates(cacheControlUpdatesForRamToggle(v, cacheControlState, cacheLane))}
+              disabled={ramCacheToggleDisabled}
             />
-            <InfoNote text={t('sessions.config.dsv4ActivationQatNote')} />
-          </>
+          </div>
         )}
-
-        {/* Stored prefix representation. Auto adds no codec. */}
-        <div className="block">
-          <span className="text-xs font-medium text-muted-foreground">
-            {t('sessions.config.storedCacheQuantization')}
-            <Tooltip text={t('sessions.config.storedCacheQuantTooltip')} />
-          </span>
-          <select value={effectiveStoredCacheQuantization} className="cfg-input" disabled>
-            <option value="auto">{dsv4Active ? t('sessions.config.storedQuantNativeTyped') : t('sessions.config.storedQuantAuto')}</option>
-          </select>
-        </div>
-        {!nativeGlmSsdActive && (exactTypedPromptDiskCache || cachePolicy.legacyDiskCacheChecked) && <div data-vmlx-section="typed-disk-cache">
-        {!effectivelyNoBatching && <PerformanceHint text={t('sessions.config.diskCacheHint')} />}
-        {openPanguExactTypedCache && <InfoNote text={t('sessions.config.openPanguDiskNote')} />}
-        {batchingOff && <IncompatWarning text={t('sessions.config.diskCacheRequiresBatching')} />}
-        {!effectivelyNoBatching && cachePolicy.legacyDiskCacheUnavailableReason === 'paged-cache-active' && <IncompatWarning text={t('sessions.config.legacyDiskPagedConflict')} />}
-        {!effectivelyNoBatching && cachePolicy.legacyDiskCacheUnavailableReason === 'architecture-requires-paged-cache' && <IncompatWarning text={t('sessions.config.legacyDiskArchConflict')} />}
-        {!batchingOff && prefixOff && !cachePolicy.legacyDiskCacheDisabled && <InfoNote text={t('sessions.config.diskCacheEnablesPrefix')} />}
-        <CheckField
-          label={t('sessions.config.enableDiskCache')}
-          tooltip={t('sessions.config.enableDiskCacheTooltip')}
-          checked={cachePolicy.legacyDiskCacheChecked}
-          onChange={v => {
-            // When switching from native VL to typed text, the old native On
-            // bit represents the same disk choice. Explicit text-disk Off
-            // must clear it too, or launch normalization would re-enable it.
-            if (normalizedDetectedFamily === 'glm5-next' && !nativeGlmSsdActive) onChange('enableBlockDiskCache', false)
-            applyCacheControlUpdates(cacheControlUpdatesForDiskToggle(v, cacheControlState))
-          }}
-          disabled={dsv4Active || cachePolicy.legacyDiskCacheDisabled}
-        />
-        {cachePolicy.legacyDiskCacheChecked && (
-          <>
-            {exactTypedPromptDiskCache ? (
-              // Exact typed snapshots live in the managed SSD pool (--disk-cache-pool): same % budget as the block
-              // store, oldest-first eviction across every cache, reported by the SSD pool notice. A flat GB cap held
-              // ~3 openPangu records (~3 GB each) and evicted on almost every turn.
-              <>
-                <InfoNote text={t('sessions.config.typedPromptPoolNote')} />
-                <SliderField settingKey="blockDiskCacheMaxPercent"
-                  label={t('sessions.config.blockCacheMaxPercent')}
-                  tooltip={t('sessions.config.blockCacheMaxPercentTooltip')}
-                  value={config.blockDiskCacheMaxPercent}
-                  onChange={v => {
-                    onChange('blockDiskCacheMaxGb', undefined)
-                    onChange('blockDiskCacheMaxPercent', v)
-                  }}
-                  min={0}
-                  max={90}
-                  step={1}
-                  allowFractional
-                  maxInput={90}
-                  defaultValue={10}
-                  allowUnlimited
-                  unlimitedValue={0}
-                  unlimitedLabel={t('sessions.cache.unlimited')}
-                />
-              </>
-            ) : (
-            <SliderField settingKey="diskCacheMaxGb"
-              label={t('sessions.config.maxCacheSizeGb')}
-              tooltip={t('sessions.config.maxCacheSizeTooltip')}
-              value={config.diskCacheMaxGb}
-              onChange={v => onChange('diskCacheMaxGb', v)}
-              min={0}
-              max={100}
-              step={1}
-              defaultValue={10}
-              allowUnlimited
-              unlimitedValue={0}
-              unlimitedLabel={t('sessions.cache.unlimited')}
-            />
-            )}
-            <div className="block">
-              <span className="text-xs font-medium text-muted-foreground">
-                {t('sessions.config.cacheDirectory')}
-                <Tooltip text={t('sessions.config.cacheDirectoryTooltip')} />
-              </span>
-              <input
-                type="text"
-                value={config.diskCacheDir || ''}
-                onChange={e => onChange('diskCacheDir', e.target.value)}
-                placeholder={t('sessions.config.diskCachePathPlaceholder')}
-                className="cfg-input text-xs"
-              />
-            </div>
-          </>
+        {simpleCacheTier.ramOn && (
+          <SliderField settingKey="cacheMemoryPercent"
+            label={t('sessions.config.ramCacheMaxPercent')}
+            tooltip={t('sessions.config.ramCacheMaxPercentTooltip')}
+            value={config.cacheMemoryPercent}
+            onChange={v => onChange('cacheMemoryPercent', v)}
+            min={1}
+            max={100}
+            step={1}
+            defaultValue={DEFAULT_CONFIG.cacheMemoryPercent}
+            maxInput={100}
+          />
         )}
-        </div>}
+        {exactTypedPromptDiskCache && simpleCacheTier.ssdOn && <InfoNote text={t('sessions.config.ssdOnlyLaneNote')} />}
+        {!batchingOff && !nativeSpeculativeCache && simpleCacheTier.tier === 'off' && <InfoNote text={t('sessions.config.cacheOffNote')} />}
       </Section>
-
-
-
-
-
-
 
       {/* Power Management — visible for ALL model types (text + image) */}
       <Section title={t('sessions.config.powerManagement')} sectionKey="power" expanded={expandedSections.power} onToggle={() => toggleSection('power')}>
@@ -1482,6 +1173,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                 m3Active,
                 zayaCcaActive,
                 turboQuantActive,
+                fp8KvActive,
                 lagunaMixedSwaTurboQuantActive,
                 hybridCacheActive,
               })}
@@ -1507,14 +1199,74 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             ? t('sessions.config.jitDisabledHybrid')
             : turboQuantActive
             ? t('sessions.config.jitDisabledTurboQuant')
+            : fp8KvActive
+            ? t('sessions.config.jitDisabledFp8Kv')
             : lagunaMixedSwaTurboQuantActive
             ? t('sessions.config.jitDisabledLaguna')
             : flashMoeActive
             ? t('sessions.config.jitDisabledFlashMoe')
             : t('sessions.config.jitDisabledDistributed')} />
         )}
+        <div className="block" data-vmlx-setting="fp8KvCache">
+          <span className="text-xs font-medium text-muted-foreground">
+            {t('sessions.config.fp8KvCache')}
+            <Tooltip text={t('sessions.config.fp8KvCacheTooltip')} />
+            <button
+              type="button"
+              onClick={(e) => { e.preventDefault(); e.stopPropagation(); setShowFp8KvHelp(!showFp8KvHelp) }}
+              className="ml-1 inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-muted text-muted-foreground text-[10px] font-bold cursor-help select-none hover:bg-accent"
+              title={t('sessions.config.fp8KvCompatTitle')}
+              data-vmlx-control="fp8-kv-help"
+            >
+              ?
+            </button>
+          </span>
+          <select
+            value={fp8KvCompatible ? fp8KvMode : 'auto'}
+            onChange={e => onChange('fp8KvCache', e.target.value as 'auto' | 'on' | 'off')}
+            disabled={!fp8KvCompatible}
+            className="cfg-input"
+            data-vmlx-control="setting-fp8KvCache"
+          >
+            <option value="auto">
+              {detectedFp8AttentionKv ? t('sessions.config.fp8KvCacheAutoDetected') : t('sessions.config.fp8KvCacheAuto')}
+            </option>
+            <option value="on">{t('sessions.config.fp8KvCacheOn')}</option>
+            <option value="off">{t('sessions.config.fp8KvCacheOff')}</option>
+          </select>
+          {!fp8KvCompatible && (
+            <InfoNote text={turboQuantActive ? t('sessions.config.fp8KvDisabledTurboQuant') : t('sessions.config.fp8KvDisabledComposite')} />
+          )}
+          {fp8KvCompatible && detectedFp8WeightScheme && (
+            <InfoNote text={t('sessions.config.fp8WeightsDetectedNote', { scheme: detectedFp8WeightScheme })} />
+          )}
+          {showFp8KvHelp && (
+            <div className="mt-1.5 bg-background border border-border rounded p-2.5 text-xs space-y-2 leading-relaxed text-muted-foreground">
+              <div className="font-medium text-foreground">{t('sessions.config.fp8KvCompatTitle')}</div>
+              <p>{t('sessions.config.fp8KvCompatOverview')}</p>
+              <p>{t('sessions.config.fp8KvCompatHybrid')}</p>
+              <p>{t('sessions.config.fp8KvCompatSliding')}</p>
+              <p>{t('sessions.config.fp8KvCompatTiers')}</p>
+              <p className="text-[11px] italic">{t('sessions.config.fp8KvCompatComposite')}</p>
+            </div>
+          )}
+        </div>
         {dsv4Active && (
           <PerformanceHint text={t('sessions.config.dsv4CompiledDecodeHint')} />
+        )}
+        {/* DSV4 runtime fidelity knob (restart required). Default Off; a saved
+            On is forwarded to the engine as DSV4_ACTIVATION_QAT=1, so the
+            control stays visible wherever the DSV4 runtime controls live. */}
+        {dsv4Active && (
+          <div data-vmlx-control="dsv4-activation-qat" data-vmlx-state={config.dsv4ActivationQat === true ? 'on' : 'off'}>
+            <CheckField
+              label={t('sessions.config.dsv4ActivationQat')}
+              tooltip={t('sessions.config.dsv4ActivationQatTooltip')}
+              checked={config.dsv4ActivationQat === true}
+              onChange={v => onChange('dsv4ActivationQat', v)}
+            />
+            <InfoNote text={t('sessions.config.dsv4ActivationQatNote')} />
+          </div>
         )}
 
         <SliderField settingKey="streamInterval"
@@ -1830,7 +1582,19 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
 
 
       {/* Native in-model MTP */}
-      <Section title={t('sessions.config.specDecoding')} sectionKey="specDecode" expanded={expandedSections.specDecode} onToggle={() => toggleSection('specDecode')} hidden={isImage || dsv4Active}>
+      {/* DSV4 family: only DeepSeek-V4.1's bundled DSpark checkbox (its engine drops external drafters). */}
+      <Section title={t('sessions.config.specDecoding')} sectionKey="specDecode" expanded={expandedSections.specDecode} onToggle={() => toggleSection('specDecode')} hidden={isImage || (dsv4Active && !bundledDspark)}>
+        {dsv4Active && bundledDspark && (
+          <div data-vmlx-control="use-bundled-dspark">
+            <CheckField
+              label={t('sessions.config.useBundledDspark', { name: bundledDspark.name })}
+              tooltip={t('sessions.config.useBundledDsparkTextLaneTooltip')}
+              checked={dsparkActive}
+              onChange={v => onChange('useBundledDspark', v)}
+            />
+          </div>
+        )}
+        {!dsv4Active && <>
         {nativeMtpDetected && <div data-vmlx-section="nativeMtp">
         {!nativeMtpSupported && (
           <IncompatWarning text={detectedNativeMtp?.blockedReason || t('sessions.config.nativeMtpBlockedFallback')} />
@@ -1865,20 +1629,33 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
         )}
         </div>}
         <PerformanceHint text={t('sessions.config.specDecodeHint')} />
-        {config.continuousBatching && !dflash2Speculative && !multimodalActive && <IncompatWarning text={t('sessions.config.specDecodeIncompatBatching')} />}
+        {effectiveContinuousBatching && !dflash2Speculative && !multimodalActive && <IncompatWarning text={t('sessions.config.specDecodeIncompatBatching')} />}
         {multimodalActive && config.speculativeModel && !dflash2Speculative && <IncompatWarning text={t('sessions.config.specDecodeIncompatVlm')} />}
         <Field label={t('sessions.config.draftModel')} tooltip={t('sessions.config.draftModelTooltip')}>
           <input type="text" value={config.speculativeModel} onChange={e => onChange('speculativeModel', e.target.value)} placeholder={t('sessions.config.specModelPlaceholder')} className="cfg-input" disabled={dsv4Active || (!multimodalActive && config.continuousBatching)} />
         </Field>
         {bundledDspark && (
-          <div data-vmlx-control="use-bundled-dspark">
+          <div data-vmlx-control={bundledDspark.method === 'dfly2' ? 'use-bundled-dfly2' : 'use-bundled-dspark'}>
             <CheckField
-              label={t('sessions.config.useBundledDspark', { name: bundledDspark.name })}
-              tooltip={t('sessions.config.useBundledDsparkTooltip')}
+              label={t(
+                bundledDspark.method === 'dfly2' ? 'sessions.config.useBundledDfly2' : 'sessions.config.useBundledDspark',
+                { name: bundledDspark.name },
+              )}
+              tooltip={t(
+                normalizedDetectedFamily === 'lyber-hy4' ? 'sessions.config.lyberDfly2Tooltip' : bundledDspark.method === 'dfly2'
+                  ? 'sessions.config.useBundledDfly2TextLaneTooltip'
+                  : (bundledDspark.textLane ? 'sessions.config.useBundledDsparkTextLaneTooltip' : 'sessions.config.useBundledDsparkTooltip'),
+              )}
               checked={dsparkActive}
               disabled={dsparkOverridden}
               onChange={v => onChange('useBundledDspark', v)}
             />
+            {cacheControlState.nativeRamCache && <CheckField
+              label={t('sessions.config.dfly2FastVerify')}
+              tooltip={t('sessions.config.dfly2FastVerifyTooltip')}
+              checked={config.dfly2FastVerify === true}
+              onChange={v => onChange('dfly2FastVerify', v)}
+            />}
           </div>
         )}
         {bundledDflash2 && (
@@ -1921,6 +1698,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
           />
         )}
         {dflash2Speculative && <InfoNote text={t('sessions.config.dflash2AdaptiveBlockNote')} />}
+        </>}
       </Section>
 
       {/* Speculative Decoding */}
@@ -2114,7 +1892,8 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
-    value: 'hunyuan', label: 'Hy3 / Hunyuan — Tencent XML tools', format: '<tool_calls><tool_call>fn<tool_sep><arg_key>arg</arg_key><arg_value>val</arg_value></tool_call></tool_calls>', models: [
+    value: 'hunyuan', label: 'Hy3 / Lyber-HY4 / Hunyuan — Tencent XML tools', format: '<tool_calls><tool_call>fn<tool_sep><arg_key>arg</arg_key><arg_value>val</arg_value></tool_call></tool_calls>', models: [
+      'Lyber-HY4 (770B JANGHT / MXFP4 + DFly2)',
       'Hy3-preview / Hunyuan model_type=hy_v3 bundles',
       'Hunyuan/Tencent XML tool-call contract',
     ]
@@ -2144,7 +1923,8 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
-    value: 'glm47', label: 'GLM / GPT-OSS — GLM-4 / GLM-4.7 / GLM-Z1', format: '<tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>', models: [
+    value: 'glm47', label: 'GLM / Ling-3.2 / GPT-OSS — GLM-4 / GLM-4.7 / Ling-3.2-Air', format: '<tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>', models: [
+      'Ling-3.2-Air (bailing_moe_v3_vl — JANGHT2.5 / MXFP4 / FP8 / BF16)',
       'GLM-4 (9B)', 'GLM-4.7 (9B)', 'GLM-4.7 Flash (9B MoE)', 'GLM-Z1 (32B)', 'GPT-OSS-20B/120B',
     ]
   },
@@ -2213,13 +1993,26 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
       'Auto-detected for minimax_m3 / minimax_m3_vl bundles.',
     ]
   },
+  {
+    value: 'ernie', label: 'ERNIE 5.5 — ERNIE XML tool_call', format: '<ernie:tool_call><invoke name="fn"><parameter name="arg">val</parameter></invoke></ernie:tool_call>', models: [
+      'ERNIE 5.5 Flash Preview (JANGHT / native MXFP8)',
+      'Auto-detected for ernie5_5_moe bundles.',
+    ]
+  },
+  {
+    value: 'inkling', label: 'Inkling 2 — Inkling native tool calls', format: '<|content_tool_call|>...<|content_end|>', models: [
+      'Inkling-2-Mini (JANGH2 / JANGHT4.2 / NVFP4)',
+      'Auto-detected for inkling2 / inkling2_loop bundles.',
+    ]
+  },
 ]
 
 const REASONING_PARSER_OPTIONS: ParserOption[] = [
   { value: 'auto', label: 'Auto-detect (recommended)' },
   { value: '', label: 'None (disable reasoning extraction)' },
   {
-    value: 'qwen3', label: 'Qwen3 — Qwen / QwQ / StepFun', format: '<think>...reasoning...</think>content  (strict: both tags required)', models: [
+    value: 'qwen3', label: 'Qwen3 / Ling-3.2 — Qwen / QwQ / Ling-3.2 / StepFun', format: '<think>...reasoning...</think>content  (strict: both tags required)', models: [
+      'Ling-3.2-Air (bailing_moe_v3_vl, vision+video+reasoning)',
       'Qwen3.5-VL (0.8B\u2013122B MoE, vision+reasoning)', 'Qwen3 (0.6B\u2013235B, all sizes)',
       'Qwen3-Coder (all sizes)', 'Qwen3-MoE (22B/57B)', 'QwQ-32B',
       'StepFun Step-3.7 Flash JANG/VL', 'StepFun Step-3.5 Flash (8B MoE)', 'StepFun Step-3.5', 'StepFun Step-1V (vision)',
@@ -2285,6 +2078,25 @@ const REASONING_PARSER_OPTIONS: ParserOption[] = [
     value: 'think_xml', label: 'Think XML — MiMo XML reasoning', format: '<think>...reasoning...</think>content  (XML reasoning blocks)', models: [
       'MiMo V2.5 JANG 2L',
       'Use only when model metadata selects think_xml; MiMo generation quality remains separately gated.',
+    ]
+  },
+  {
+    value: 'ernie', label: 'ERNIE 5.5 — ERNIE think rail', format: '<ernie:think>...reasoning...</ernie:think>content', models: [
+      'ERNIE 5.5 Flash Preview (JANGHT / native MXFP4 / MXFP8)',
+      'Auto-detected for ernie5_5_moe bundles.',
+    ]
+  },
+  {
+    value: 'hy4', label: 'HY4 / Hy4-flash — opensource think rail', format: '<think:opensource>...reasoning...</think:opensource>content', models: [
+      'Lyber-HY4 (770B JANGHT / MXFP4 + DFly2)',
+      'Hy4-flash (MXFP4 / FP8 with disk-backed Engram + DFly2)',
+      'Auto-detected for lyber_hy4_text and hy_v4_flash bundles.',
+    ]
+  },
+  {
+    value: 'inkling', label: 'Inkling 2 — Inkling thinking channel', format: '<|content_thinking|>...reasoning...<|content_text|>content', models: [
+      'Inkling-2-Mini (JANGH2 / JANGHT4.2 / NVFP4)',
+      'Auto-detected for inkling2 / inkling2_loop bundles.',
     ]
   },
 ]

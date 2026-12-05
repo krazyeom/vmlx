@@ -267,6 +267,48 @@ def _sanitize_nemotron_quantization_config_for_load(config: dict) -> tuple[dict 
     return override, removed
 
 
+def _minicpm_model_config_override(
+    config: dict,
+    resolved_family: str | None,
+) -> dict | None:
+    """Mirror missing official defaults after authoritative family resolution.
+
+    Architecture metadata alone must not identify MiniCPM, and an explicit
+    non-MiniCPM identity remains authoritative even under a manual override.
+    """
+    if not isinstance(config, dict) or resolved_family != "minicpm":
+        return None
+
+    model_type = str(config.get("model_type") or "").lower()
+    if model_type not in {"", "minicpm"}:
+        return None
+
+    override: dict = {}
+    if not model_type:
+        override["model_type"] = "minicpm"
+    if "rope_theta" not in config:
+        override["rope_theta"] = 10_000.0
+    return override or None
+
+
+def _minicpm_model_config_override_for_path(model_path: str | Path) -> dict | None:
+    """Resolve MiniCPM authority, then build its load-only config overlay."""
+    config_path = Path(model_path) / "config.json"
+    if not config_path.is_file():
+        return None
+    try:
+        config = json.loads(config_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(config, dict):
+        return None
+
+    from ..model_config_registry import get_model_config_registry
+
+    resolved = get_model_config_registry().lookup(str(model_path))
+    return _minicpm_model_config_override(config, resolved.family_name)
+
+
 def _apply_turboquant_to_model(model, model_path: str):
     """Apply TurboQuant KV cache compression to any MLX model.
 
@@ -643,6 +685,7 @@ _STANDARD_ARCHITECTURES = {
     "cogvlm2",
     "florence2",
     "molmo",
+    "minicpm",
     "minicpmv",
     "smolvlm",
     "internvl_chat",
@@ -1243,6 +1286,9 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
     from ..models.spark2_5 import ensure_spark2_5_runtime_registered
 
     ensure_spark2_5_runtime_registered(local_model_path)
+    from ..models.ricursive import ensure_ricursive_runtime_registered
+
+    ensure_ricursive_runtime_registered(local_model_path)
 
     if _get_model_type_from_config(local_model_path) == "naive_n05_flash":
         from ..models.naive_n05_flash.register import register_naive_n05_flash_runtime
@@ -1286,6 +1332,12 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
         from .minicpm5_qkv import prepare_minicpm5_qkv
 
         prepare_minicpm5_qkv(model, local_model_path)
+        try:
+            from ..cache.fp8_kv_cache import install_fp8_kv_cache_on_model
+
+            install_fp8_kv_cache_on_model(model)
+        except Exception as _fp8_kv_err:
+            logger.debug("FP8 KV cache setup skipped: %s", _fp8_kv_err)
         if _glm5_next_runtime_expected:
             _warm_glm5_next_first_forward(model)
             logger.info(
@@ -1301,6 +1353,19 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
                     preparation,
                 )
         return model, tokenizer
+
+    if _get_model_type_from_config(local_model_path) == "lyber_hy4_text":
+        from mlx_lm.utils import load_model, load_tokenizer
+        from ..models.lyber_hy4.language import Model, ModelArgs
+
+        # Older converted bundles install a process-wide generation plugin from
+        # model_file. Use the native architecture for these exact weights.
+        root = Path(local_model_path)
+        model, config = load_model(root, model_config={"model_file": None},
+                                   get_model_classes=lambda config: (Model, ModelArgs))
+        tokenizer = load_tokenizer(root, tokenizer_config, eos_token_ids=config.get("eos_token_id"))
+        _inject_chat_template_if_missing(tokenizer, local_model_path)
+        return _finalize_loaded_model(model, tokenizer)
 
     # ── Architecture-specific routing BEFORE the JANG gate ──
     #
@@ -1393,6 +1458,30 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
                     _m, _t = load_zaya_model(local_model_path)
                     _inject_chat_template_if_missing(_t, local_model_path)
                     return _finalize_loaded_model(_m, _t)
+            if _mt_arch == "ernie5_5_moe" or _tc_mt_arch == "ernie5_5_moe":
+                logger.info(
+                    "ERNIE 5.5 Flash bundle detected (early route) — native ernie5_5_moe runtime."
+                )
+                from ..dspark.runtime import attach_text_lane
+                from ..models.ernie5_5_moe import load_ernie5_5_moe, load_ernie_tokenizer
+
+                _m = load_ernie5_5_moe(local_model_path)
+                _t = load_ernie_tokenizer(local_model_path)
+                attach_text_lane(_m, local_model_path)
+                return _finalize_loaded_model(_m, _t)
+            if _mt_arch == "hy_v4_flash" or _tc_mt_arch == "hy_v4_flash":
+                logger.info(
+                    "Hy4-flash bundle detected (early route) — native hy_v4_flash runtime (disk Engram + DFly2)."
+                )
+                from mlx_lm.tokenizer_utils import load as _mlx_load_tok
+                from ..dspark.runtime import attach_text_lane
+                from ..models.hy_v4_flash import load_hy_v4_flash
+
+                _m = load_hy_v4_flash(local_model_path)
+                _t = _mlx_load_tok(Path(local_model_path))
+                _inject_chat_template_if_missing(_t, local_model_path)
+                attach_text_lane(_m, local_model_path)
+                return _finalize_loaded_model(_m, _t)
             if _mt_arch == "laguna" or _tc_mt_arch == "laguna":
                 logger.info(
                     "Laguna bundle detected (early route) — load_laguna_model"
@@ -1462,10 +1551,24 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
                     _inject_chat_template_if_missing(_t, local_model_path)
                     return _finalize_loaded_model(_m, _t)
 
+                # ERNIE 5.5 Flash (`ernie5_5_moe`): self-contained HCA+MLA+mHC JANGHT2.4 runtime + bundled DSpark.
+                if _mt == "ernie5_5_moe" or _tc_mt == "ernie5_5_moe":
+                    logger.info(
+                        "ERNIE 5.5 Flash bundle detected — routing through native ernie5_5_moe runtime."
+                    )
+                    from ..dspark.runtime import attach_text_lane
+                    from ..models.ernie5_5_moe import load_ernie5_5_moe, load_ernie_tokenizer
+
+                    _m = load_ernie5_5_moe(local_model_path)
+                    _t = load_ernie_tokenizer(local_model_path)
+                    attach_text_lane(_m, local_model_path)
+                    return _finalize_loaded_model(_m, _t)
+
                 # DeepSeek V4.1-Flash (deepseek_v41): V4-family backbone + Engram
                 # taps + vision + dSpark heads. Routed through the validated
                 # jang_tools.dsv41 runtime wrapped in the engine Model contract.
                 if _mt == "deepseek_v41" or _tc_mt == "deepseek_v41":
+                    _is_dsv4_bundle = True  # no generic-loader fallback: it cannot run V4.1 (see the handlers below)
                     logger.info(
                         "DSV4.1-Flash bundle detected — routing through the "
                         "native DSV4.1 runtime wrapper (jang_tools.dsv41)."
@@ -1557,6 +1660,49 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
             )
         _generic_native_mtp_expected = bool(_generic_mtp_status.get("runtime_active"))
 
+    # MiniCPM's official config class supplies model_type/rope_theta, while
+    # MLX-LM consumes the raw mapping. Apply those missing defaults only after
+    # the registry has already resolved plain-text MiniCPM through its normal
+    # authority tiers; architecture metadata alone must remain fail-closed.
+    _model_config_override = _minicpm_model_config_override_for_path(
+        local_model_path
+    )
+    if _model_config_override:
+        logger.info(
+            "MiniCPM authority resolved: applying missing official config-class "
+            "defaults in memory (%s)",
+            ", ".join(sorted(_model_config_override)),
+        )
+
+    # Universal wide FP8 / OCP MXFP8 / FP8-attention / mixed FP8+MXFP4 / FP8+NVFP4 loader
+    # (strictly derived from config.json + safetensors headers — no model-name regex).
+    try:
+        from .fp8_format_detector import inspect_fp8_and_mixed_checkpoint
+
+        _fp8_profile = inspect_fp8_and_mixed_checkpoint(local_model_path)
+    except Exception as _fp8_det_err:
+        logger.debug("FP8/mixed checkpoint detection skipped: %s", _fp8_det_err)
+        _fp8_profile = None
+
+    if _fp8_profile is not None and _fp8_profile.needs_universal_fp8_loader:
+        logger.info(
+            "Detected native FP8/mixed checkpoint (scheme=%s, fp8_kv=%s) — loading without BF16 dequantization",
+            _fp8_profile.weight_scheme,
+            _fp8_profile.has_fp8_attention_kv,
+        )
+        from .fp8_loader import load_universal_fp8_llm
+
+        model, tokenizer = load_universal_fp8_llm(
+            local_model_path,
+            tokenizer_config=tokenizer_config,
+            model_config_override=_glm5_next_model_config_override or _model_config_override,
+            strict=False,
+        )
+        if not skip_turboquant:
+            _apply_turboquant_to_model(model, local_model_path)
+        _inject_chat_template_if_missing(tokenizer, local_model_path)
+        return _finalize_loaded_model(model, tokenizer)
+
     # Check if model needs tokenizer fallback (e.g., Nemotron).
     # Pass resolved local path so _get_model_type_from_config can read config.json.
     if _needs_tokenizer_fallback(local_model_path):
@@ -1573,7 +1719,7 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
         model, tokenizer = load(
             local_model_path,
             tokenizer_config=tokenizer_config,
-            model_config=_glm5_next_model_config_override,
+            model_config=_glm5_next_model_config_override or _model_config_override,
             lazy=False,
         )
         if not skip_turboquant:

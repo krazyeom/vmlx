@@ -12,6 +12,9 @@ import { basename, join } from 'path'
 import { homedir } from 'os'
 import { formatJangQuantizationLabel } from '../shared/jangQuantization'
 import {
+  DSV41_DEFAULT_REASONING_EFFORT,
+  DSV41_REASONING_EFFORTS,
+  MINIMAX_M3_REASONING_EFFORTS,
   normalizeReasoningEffort,
   normalizeReasoningEffortLevels,
   type ReasoningEffort,
@@ -223,6 +226,8 @@ export interface DetectedConfig {
   // child env so images are preprocessed on the text-routed path.
   m3VlRoute?: boolean
   isTurboQuant?: boolean
+  fp8AttentionKv?: boolean
+  fp8WeightScheme?: string
   quantizationLabel?: string
   nativeMtp?: {
     supported: boolean
@@ -433,6 +438,8 @@ registerFamily('spark2_5', { cacheType: 'kv', toolParser: 'spark25', reasoningPa
 // and translated to `reasoning_strength` in the request builder, so the knob
 // the user sees is the knob the model actually has.
 registerFamily('muse-glimmer', { cacheType: 'kv', toolParser: 'atem', reasoningParser: 'muse_glimmer', supportsThinking: true, supportsInstructMode: false, honorsEnableThinking: false, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], enableAutoToolChoice: true, isMultimodal: true, usePagedCache: false, description: 'Muse Glimmer (vision + video)', priority: 5 })
+registerFamily('inkling2-loop', { cacheType: 'hybrid', toolParser: 'inkling', reasoningParser: 'inkling', supportsThinking: true, supportsInstructMode: false, honorsEnableThinking: false, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], enableAutoToolChoice: true, isMultimodal: true, description: 'Inkling Mini (text and vision)', priority: 5 })
+
 registerFamily('gemma3', { cacheType: 'kv', toolParser: 'gemma3', enableAutoToolChoice: true, isMultimodal: true, description: 'Gemma 3 (multimodal)', priority: 10 })
 registerFamily('gemma3-text', { cacheType: 'kv', toolParser: 'gemma3', enableAutoToolChoice: true, description: 'Gemma 3 (text-only)', priority: 8 })
 registerFamily('gemma3n', { cacheType: 'kv', toolParser: 'gemma3', enableAutoToolChoice: true, isMultimodal: true, description: 'Gemma 3n (multimodal)', priority: 10 })
@@ -457,6 +464,12 @@ registerFamily('nemotron-h', { cacheType: 'hybrid', cacheSubtype: 'nemotron_h_ss
 // Poolside / Laguna
 registerFamily('laguna', { cacheType: 'kv', toolParser: 'glm47', reasoningParser: 'qwen3', supportsThinking: true, thinkInTemplate: false, defaultEnableThinking: false, enableAutoToolChoice: true, description: 'Laguna / Poolside coding model', priority: 10 })
 
+// Ripple (ricursive): mixed sliding/full KV, hermes JSON tool calls, and model-decided reasoning (the template ends at
+// the assistant header and never reads enable_thinking; the model opens <think> itself). No thinking switch, no off rail and
+// no effort levels exist, so the chat drawer shows none (honorsEnableThinking/supportsInstructMode false, empty efforts).
+// Mirrors engine model_configs.py.
+registerFamily('ricursive', { cacheType: 'kv', toolParser: 'hermes', reasoningParser: 'qwen3', supportsThinking: true, thinkInTemplate: false, defaultEnableThinking: true, honorsEnableThinking: false, supportsInstructMode: false, supportedReasoningEfforts: [], enableAutoToolChoice: true, description: 'Ripple (ricursive) mixed sliding/full attention', priority: 4 })
+
 // Jamba
 registerFamily('jamba', { cacheType: 'hybrid', usePagedCache: false, description: 'Jamba (Hybrid)', priority: 10 })
 
@@ -479,6 +492,10 @@ registerFamily('minimax', { cacheType: 'kv', toolParser: 'minimax', reasoningPar
 // so M3 uses the paged L1 + block-disk L2 path by default. Generic KV q4/q8 stays
 // disabled because only the native M3 codec understands the full sparse state.
 registerFamily('minimax_m3', { supportsAdaptiveThinking: true, cacheType: 'kv', toolParser: 'minimax_m3', reasoningParser: 'minimax_m3', enableAutoToolChoice: true, isMultimodal: true, usePagedCache: false, description: 'MiniMax-M3 (sparse MSA + Lightning-Indexer, VL)', priority: 5 })
+
+// ERNIE 5.5 Flash (`ernie5_5_moe`): 43-layer hybrid HCA + sparse MLA-DSA + mHC LatentMoE
+// with `<ernie:think>` reasoning, `<ernie:tool_call>` XML tools, and bundled DSpark.
+registerFamily('ernie5_5', { cacheType: 'kv', cacheSubtype: 'ernie_hca_mla', toolParser: 'ernie', reasoningParser: 'ernie', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, supportedReasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high', thinkInTemplate: true, usePagedCache: false, enableAutoToolChoice: true, isMultimodal: false, description: 'ERNIE 5.5 Flash (HCA + MLA-DSA + mHC LatentMoE)', priority: 4 })
 
 // openPangu-2.0-Flash: 92B MoE (6B active) MLA + DSA/SWA hybrid + 3 stateful
 // causal convs + mHC hyper-connections. Mirrors the engine registry entry
@@ -505,11 +522,19 @@ registerFamily('dots3_note', { cacheType: 'kv', cacheSubtype: 'dots3_hybrid_full
 // content. Keep DeepSeek tool parsing, but do not advertise a reasoning parser
 // or thinking capability even when stale JANG sidecars claim deepseek_r1.
 registerFamily('ling', { cacheType: 'hybrid', toolParser: 'deepseek', supportsThinking: false, thinkInTemplate: false, usePagedCache: false, enableAutoToolChoice: true, description: 'Ling / Bailing hybrid', priority: 20 })
+// Ling-3.2-Air / BailingMoeV3-VL (`bailing_moe_v3_vl`): 35 KDA + 7 absorbed MLA
+// + 27-layer `qwen3_moe_vit` vision tower + Layer-42 Native MTP head.
+// Template opens `<think>` by default (`enable_thinking=true` -> `detailed thinking on`,
+// `enable_thinking=false` -> `detailed thinking off` + `<think></think>`) and uses
+// GLM-4.7 XML `<tool_call>` tags.
+registerFamily('ling3-vl', { cacheType: 'hybrid', toolParser: 'glm47', reasoningParser: 'qwen3', supportsThinking: true, supportsInstructMode: true, honorsEnableThinking: true, thinkInTemplate: true, defaultEnableThinking: true, usePagedCache: false, enableAutoToolChoice: true, isMultimodal: true, description: 'Ling-3.2-Air Vision-Language (KDA + MLA + Layer-42 MTP)', priority: 3 })
 
 // Tencent Hy3-preview: text-only dense GQA KV + MoE. The chat template uses
 // reasoning_effort=no_think|low|high, so Python normalizes the UI thinking
 // toggle into Hy3's effort field before render.
 registerFamily('hy3', { cacheType: 'kv', toolParser: 'hunyuan', reasoningParser: 'qwen3', enableAutoToolChoice: true, description: 'Tencent Hy3-preview', priority: 4 })
+registerFamily('hy4-flash', { cacheType: 'kv', cacheSubtype: 'hy4_hybrid_dsa_swa', toolParser: 'hunyuan', reasoningParser: 'hy4', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, supportedReasoningEfforts: ['high'], defaultReasoningEffort: 'high', thinkInTemplate: true, usePagedCache: false, enableAutoToolChoice: true, isMultimodal: true, description: 'Hy4-flash (Engram + IndexPool DSA/SWA MLA + DFly2)', priority: 4 })
+registerFamily('lyber-hy4', { cacheType: 'kv', toolParser: 'hunyuan', reasoningParser: 'hy4', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, supportedReasoningEfforts: ['high'], defaultReasoningEffort: 'high', thinkInTemplate: true, usePagedCache: false, enableAutoToolChoice: true, description: 'Lyber HY4 770B MXFP4 (Gated MLA + 256-expert MoE + DFly2)', priority: 4 })
 
 // StepFun
 registerFamily('step-vl', { cacheType: 'kv', toolParser: 'step3p5', reasoningParser: 'qwen3', enableAutoToolChoice: true, isMultimodal: true, description: 'StepFun Step-1V Vision-Language', priority: 3 })
@@ -542,6 +567,10 @@ registerFamily('lfm2', { cacheType: 'hybrid', cacheSubtype: 'lfm2_moe_hybrid_ssm
 registerFamily('starcoder', { cacheType: 'kv', description: 'StarCoder', priority: 30 })
 registerFamily('stablelm', { cacheType: 'kv', description: 'StableLM', priority: 30 })
 registerFamily('baichuan', { cacheType: 'kv', description: 'Baichuan', priority: 30 })
+
+// Plain-text MiniCPM. MLX-LM already ships the runtime model; this row only
+// declares the vMLX family/session policy and stays separate from MiniCPM-V.
+registerFamily('minicpm', { cacheType: 'kv', supportsThinking: false, isMultimodal: false, description: 'MiniCPM text', priority: 20 })
 
 // VLM / MLLM models
 registerFamily('yi-vl', { cacheType: 'kv', isMultimodal: true, description: 'Yi Vision-Language', priority: 15 })
@@ -602,6 +631,7 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'mimo_v2': 'mimo_v2',
   'naive_n05_flash': 'naive_n05_flash',
   'nanbeige': 'nanbeige',
+  'ricursive': 'ricursive',
   // ── Llama family ──
   'llama': 'llama3',
   'llama4': 'llama4',
@@ -641,8 +671,13 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'bailing_moe_v2_5': 'ling',
   'bailing_moe_linear': 'ling',
   'bailing_moe': 'ling',
-  // ── Tencent Hy3 ──
+  'bailing_moe_v3_vl': 'ling3-vl',
+  'ling3_vl': 'ling3-vl',
+  // ── Tencent Hy3 / Hy4-flash ──
   'hy_v3': 'hy3',
+  'hy_v4_flash': 'hy4-flash',
+  'lyber_hy4': 'lyber-hy4',
+  'lyber_hy4_text': 'lyber-hy4',
   // ── GLM family ──
   'chatglm': 'glm4',
   'glm_moe_dsa': 'glm5',
@@ -670,6 +705,8 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'gemma4_unified': 'gemma4',
   'gemma4_unified_text': 'gemma4-text',
   'muse_glimmer': 'muse-glimmer',
+  'inkling2_loop': 'inkling2-loop',
+  'inkling2_loop_text': 'inkling2-loop',
   // ── Phi family ──
   'phi3': 'phi3',
   'phi3v': 'phi3-vision',
@@ -686,6 +723,7 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'minimax_m3': 'minimax_m3',
   'openpangu_v2': 'openpangu_v2',
   'minimax_m3_vl': 'minimax_m3',
+  'ernie5_5_moe': 'ernie5_5',
   // ── Jamba / Mamba / SSM ──
   'jamba': 'jamba',
   'mamba': 'mamba',
@@ -736,6 +774,7 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'florence2': 'florence',
   'got_ocr2': 'got-ocr',
   'molmo': 'molmo',
+  'minicpm': 'minicpm',
   'minicpmv': 'minicpm-v',
   'minicpmv4_7': 'minicpm-v4.7',
   'smolvlm': 'smolvlm',
@@ -1405,22 +1444,37 @@ function detectNativeMtpCapability(
     'qwen3_5_text',
     'qwen3_5_moe',
     'qwen3_5_moe_text',
+    'qwen3_5_vl',
+    'qwen3_6',
+    'qwen3_6_text',
+    'qwen3_6_moe',
+    'qwen3_6_moe_text',
+    'qwen3_6_vl',
+    'qwen3_8',
+    'qwen3_8_text',
+    'qwen3_8_moe',
+    'qwen3_8_moe_text',
+    'qwen3_8_vl',
     'qwen4_exp',
     'qwen4_exp_text',
     'hy_v3',
     'dots3_note',
     'glm5_next',
     'glm5_next_text',
+    'bailing_moe_v3_vl',
+    'ling3_vl',
   ])
   const modelTypes = [
     parsedConfig.model_type,
     parsedConfig.text_config?.model_type,
     jangCfg?.capabilities?.family,
+    jangCfg?.architecture,
   ].map(value => String(value || '').toLowerCase())
   const nemotronImageOnly = isNemotronImageOnlyArtifact(parsedConfig, modelPath)
   if (!nemotronImageOnly && !modelTypes.some(value => supportedFamilies.has(value))) return undefined
   const hy3 = modelTypes.includes('hy_v3')
   const glm5Next = modelTypes.includes('glm5_next') || modelTypes.includes('glm5_next_text')
+  const bailingMoeV3Vl = modelTypes.includes('bailing_moe_v3_vl') || modelTypes.includes('ling3_vl')
   const tuningDepth = readNativeMtpTuningDepth(modelPath)
   const hy3OutputEquivalent = hy3
     ? nativeMtpOutputEquivalent(modelPath)
@@ -1473,11 +1527,11 @@ function detectNativeMtpCapability(
       parsedConfig?.text_config?.num_hidden_layers
       ?? parsedConfig?.num_hidden_layers,
     )
-    const hasAppendedGlmMtp = glm5Next
+    const hasAppendedLayerMtp = (glm5Next || bailingMoeV3Vl)
       && Number.isInteger(baseLayerCount)
       && baseLayerCount > 0
-      && keys.some(key => key.startsWith(`model.layers.${baseLayerCount}.`))
-    const hasMtp = keys.some(key => /(^|\.)mtp(\.|$)/.test(key)) || hasAppendedGlmMtp
+      && keys.some(key => key.startsWith(`model.layers.${baseLayerCount}.`) || key.startsWith(`language_model.model.layers.${baseLayerCount}.`))
+    const hasMtp = keys.some(key => /(^|\.)mtp(\.|$)/.test(key)) || hasAppendedLayerMtp
     if (!hasMtp) return undefined
     const hasVisionWeights = keys.some(key =>
       /(^|\.)(vision_tower|vision_model|visual|patch_embed|multi_modal_projector|mm_projector|image_newline)(\.|$)/.test(key),
@@ -1648,6 +1702,11 @@ function applyConfigMetadataOverrides(
   parsedConfig: any,
 ): DetectedConfig {
   const next = { ...detected }
+  if (parsedConfig?.model_type === 'lyber_hy4_text') {
+    next.isMultimodal = false
+    next.forceTextOnly = true
+    next.runtimeModalities = ['text']
+  }
   const isQwen36 = next.family === 'qwen3.5' || next.family === 'qwen3.5-moe'
   if (isQwen36 && configDeclaresLinearAttention(parsedConfig)) {
     next.cacheType = 'hybrid'
@@ -2099,7 +2158,7 @@ function resolveJangMultimodal(jangCfg: any, parsedConfig: any, modelPath: strin
  * treated as "does not honour it", or a control would be hidden on missing
  * data rather than on evidence.
  */
-function bundleReadsEnableThinking(modelPath: string): boolean | undefined {
+function bundleReadsEnableThinking(modelPath: string, modelType: string): boolean | undefined {
   let sawTemplate = false
   for (const name of ['chat_template.jinja', 'tokenizer_config.json']) {
     const file = join(modelPath, name)
@@ -2108,11 +2167,105 @@ function bundleReadsEnableThinking(modelPath: string): boolean | undefined {
       const text = readFileSync(file, 'utf-8')
       sawTemplate = true
       if (text.includes('enable_thinking')) return true
+      // HY4 translates the boolean into the template's high/no_think effort.
+      if ((modelType === 'lyber_hy4_text' || modelType === 'hy_v4_flash')
+          && text.includes('reasoning_effort') && text.includes('no_think')) return true
     } catch {
       // unreadable file tells us nothing; fall through to "unknown"
     }
   }
   return sawTemplate ? false : undefined
+}
+
+/**
+ * Does the bundle's Jinja template render `reasoning_effort` (or its `effort`
+ * alias)? MiniMax-M3.1's template emits `<effort>{{ reasoning_effort }}</effort>`;
+ * a MiniMax-M3 template without that branch has no effort control, and offering
+ * levels there would be buttons that change nothing.
+ */
+function bundleTemplateRendersReasoningEffort(modelPath: string): boolean {
+  const file = join(modelPath, 'chat_template.jinja')
+  if (!existsSync(file)) return false
+  try {
+    const text = readFileSync(file, 'utf-8')
+    return text.includes('reasoning_effort') && text.includes('<effort>')
+  } catch {
+    return false
+  }
+}
+
+function detectFp8CheckpointMetadata(
+  parsedConfig: any,
+  modelPath: string,
+): { fp8AttentionKv?: boolean; fp8WeightScheme?: string } {
+  if (!parsedConfig || typeof parsedConfig !== 'object') return {}
+  const qcfg =
+    (parsedConfig.quantization_config && typeof parsedConfig.quantization_config === 'object'
+      ? parsedConfig.quantization_config
+      : undefined) ??
+    (parsedConfig.text_config?.quantization_config && typeof parsedConfig.text_config.quantization_config === 'object'
+      ? parsedConfig.text_config.quantization_config
+      : undefined) ??
+    (parsedConfig.quantization && typeof parsedConfig.quantization === 'object'
+      ? parsedConfig.quantization
+      : undefined)
+
+  let fp8AttentionKv = false
+  for (const sub of [qcfg, parsedConfig, parsedConfig.text_config]) {
+    if (!sub || typeof sub !== 'object') continue
+    const kvRaw = sub.kv_cache_scheme ?? sub.kv_cache_dtype ?? sub.kv_cache_quant ?? sub.kv_cache_quant_algo
+    if (typeof kvRaw === 'string' && /fp8|e4m3|e5m2/i.test(kvRaw)) {
+      fp8AttentionKv = true
+      break
+    }
+    if (kvRaw && typeof kvRaw === 'object' && Number(kvRaw.num_bits ?? kvRaw.bits) === 8) {
+      fp8AttentionKv = true
+      break
+    }
+  }
+
+  let fp8WeightScheme: string | undefined
+  if (qcfg && typeof qcfg === 'object') {
+    const qm = String(qcfg.quant_method ?? qcfg.format ?? qcfg.mode ?? '').toLowerCase()
+    if (qm === 'fp8' || qm.includes('fp8') || qm === 'mxfp8') {
+      fp8WeightScheme = qm === 'mxfp8' ? 'ocp_mxfp8' : 'fp8'
+    } else if (qm === 'nvfp4' || qm.includes('nvfp4')) {
+      fp8WeightScheme = 'nvfp4'
+    }
+    const groups = qcfg.config_groups
+    if (groups && typeof groups === 'object') {
+      let sawFp8 = false
+      let sawMxfp4 = false
+      let sawNvfp4 = false
+      for (const g of Object.values(groups) as any[]) {
+        if (!g || typeof g !== 'object') continue
+        const fmt = String(g.format ?? '').toLowerCase()
+        const bits = Number(g.weights?.num_bits ?? 0)
+        const wtype = String(g.weights?.type ?? '').toLowerCase()
+        if (fmt.includes('fp8') || (bits === 8 && wtype === 'float')) sawFp8 = true
+        if (fmt.includes('mxfp4')) sawMxfp4 = true
+        if (fmt.includes('nvfp4') || (bits === 4 && wtype === 'float' && !fmt.includes('mxfp4'))) sawNvfp4 = true
+      }
+      if (sawFp8 && sawMxfp4) fp8WeightScheme = 'mixed_fp8_mxfp4'
+      else if (sawFp8 && sawNvfp4) fp8WeightScheme = 'mixed_fp8_nvfp4'
+      else if (sawFp8) fp8WeightScheme = fp8WeightScheme ?? 'fp8'
+      else if (sawNvfp4) fp8WeightScheme = fp8WeightScheme ?? 'nvfp4'
+    }
+  }
+
+  const keys = bundleArtifactWeightKeys(modelPath)
+  if (keys) {
+    if (keys.some(k => k.endsWith('.k_scale') || k.endsWith('.v_scale') || k.endsWith('.kv_scale') || k.endsWith('.key_scale') || k.endsWith('.value_scale'))) {
+      fp8AttentionKv = true
+    }
+    if (!fp8WeightScheme && keys.some(k => k.endsWith('.weight_scale_inv') || k.endsWith('.weight_scale'))) {
+      fp8WeightScheme = 'fp8'
+    }
+  }
+  return {
+    ...(fp8AttentionKv ? { fp8AttentionKv: true } : {}),
+    ...(fp8WeightScheme ? { fp8WeightScheme } : {}),
+  }
 }
 
 export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
@@ -2138,8 +2291,9 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
         (typeof parsed.max_position_embeddings === 'number' ? parsed.max_position_embeddings : undefined) ??
         (typeof parsed.max_sequence_length === 'number' ? parsed.max_sequence_length : undefined) ??
         (typeof parsed.seq_length === 'number' ? parsed.seq_length : undefined) ??
-        // Some models nest it in text_config (VL models)
-        (typeof parsed.text_config?.max_position_embeddings === 'number' ? parsed.text_config.max_position_embeddings : undefined)
+        // Some models nest it in text_config (VL models / Inkling-2)
+        (typeof parsed.text_config?.max_position_embeddings === 'number' ? parsed.text_config.max_position_embeddings : undefined) ??
+        (typeof parsed.text_config?.model_max_length === 'number' ? parsed.text_config.model_max_length : undefined)
 
       let familyName: string | undefined = modelType ? MODEL_TYPE_TO_FAMILY[modelType] : undefined
       // JANG Tier-1 fallback: when config.json model_type is not a recognized
@@ -2204,7 +2358,7 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
             // (no template on disk) keeps the registry value — a control must
             // be hidden on evidence, never on missing data.
             {
-              const readsIt = bundleReadsEnableThinking(modelPath)
+              const readsIt = bundleReadsEnableThinking(modelPath, modelType)
               if (familyName === 'minimax_m3') {
                 // The server maps the public boolean to M3's native
                 // enabled/disabled thinking_mode, including VL preprocessing.
@@ -2218,6 +2372,21 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
                 // chat_template is not evidence that the toggle is ignored.
                 detected.honorsEnableThinking = true
               } else if (readsIt !== undefined) detected.honorsEnableThinking = readsIt
+            }
+            // Reasoning effort levels come from the bundle's own prompt code, not
+            // from a family guess: a level the template does not render would
+            // be a button that does nothing. Neither bundle carries a jang_config
+            // reasoning stamp (a stamp below still wins when one exists).
+            if (familyName === 'minimax_m3' && bundleTemplateRendersReasoningEffort(modelPath)) {
+              // M3.1: `<effort>{{ reasoning_effort }}</effort>` in chat_template.jinja; five documented values, no
+              // default tag when unset.
+              detected.supportedReasoningEfforts = [...MINIMAX_M3_REASONING_EFFORTS]
+              delete detected.defaultReasoningEffort
+            } else if (modelType === 'deepseek_v41' && existsSync(join(modelPath, 'encoding', 'encoding.py'))) {
+              // V4.1: encoding.py renders a 1..100 budget (default "high" = 75) in thinking mode; vMLX maps every
+              // level onto that budget (models/deepseek_v4_1/chat_encoding.py).
+              detected.supportedReasoningEfforts = [...DSV41_REASONING_EFFORTS]
+              detected.defaultReasoningEffort = DSV41_DEFAULT_REASONING_EFFORT
             }
             if (configMarksTurboQuant(parsed)) {
               detected.isTurboQuant = true
@@ -2281,6 +2450,12 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
           }
           detected = applyLagunaVariantHint(detected, parsed, parsedJangConfig)
           detected = applyConfigMetadataOverrides(detected, parsed)
+          const fp8Meta = detectFp8CheckpointMetadata(parsed, modelPath)
+          if (fp8Meta.fp8AttentionKv) detected.fp8AttentionKv = true
+          if (fp8Meta.fp8WeightScheme) detected.fp8WeightScheme = fp8Meta.fp8WeightScheme
+          if (!detected.quantizationLabel && fp8Meta.fp8WeightScheme) {
+            detected.quantizationLabel = fp8Meta.fp8WeightScheme.toUpperCase()
+          }
           if (isNemotronImageOnlyArtifact(parsed, modelPath)) {
             detected.architectureHints = { ...detected.architectureHints, nemotronImageOnly: true }
             detected.runtimeModalities = ['text', 'vision']

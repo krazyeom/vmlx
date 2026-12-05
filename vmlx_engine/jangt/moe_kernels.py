@@ -469,6 +469,114 @@ def pad_rows(U: dict, align_words: int) -> dict:
     return V
 
 
+# ------------------------------------------------------------------------------------------- SwiGLU variants
+# Every gate/up epilogue of the JTMixedSwitchGLU paths (decode v3, fused decode, sorted prefill, unfused fallbacks)
+# turns the gate pre-activation g and the up pre-activation u into h with one of three activations:
+#   "silu" (default): h = silu(g') * u'                        GLM-5.3 / DSV4.1 (limit L > 0), N0.5 / MiMo (L = 0)
+#   "oai":            h = g' * sigmoid(alpha * g') * (u' + 1)  MiniMax-M3 / M3.1 (alpha 1.702, L 7)
+#   "inkling":        h = softcap(g', cg) * sigmoid(g') * softcap(u', cu),  softcap(x, c) = tanh(x / c) * c
+#                     Inkling-2 (inkling2 / inkling2_loop): caps (cg, cu) = the model config's mlp_gate_softcap /
+#                     mlp_up_softcap (Inkling-2-Mini: 4, 25); the sigmoid sees the raw gate; no limit.
+# where, when L > 0, g' = min(g, L) (the gate is clipped from above only) and u' = clip(u, -L, L); else g' = g, u' = u.
+# The variant's compile-time parameter ("alpha" in every signature) is act_param(act, alpha): 0.0 for "silu", the float
+# alpha for "oai", the float pair (cg, cu) for "inkling". "silu" generates exactly the source (and kernel names) these
+# kernels had before the variants existed.
+ACTS = ("silu", "oai", "inkling", "bailing")
+
+
+def check_act(act: str) -> str:
+    if act not in ACTS:
+        raise ValueError(f"jangt: unknown SwiGLU variant {act!r} (expected one of {ACTS})")
+    return act
+
+
+def act_param(act: str, alpha=0.0):
+    """The normalized (hashable) compile-time parameter of a variant: 0.0 (silu/bailing), float alpha (oai), (cg, cu) (inkling).
+    Fails closed on an inkling parameter that is not two finite positive caps."""
+    if check_act(act) == "oai":
+        return float(alpha)
+    if act == "inkling":
+        try:
+            gc, uc = (float(v) for v in alpha)
+        except (TypeError, ValueError):
+            raise ValueError(f"jangt: inkling activation needs (gate_softcap, up_softcap), got {alpha!r}") from None
+        if not (np.isfinite(gc) and np.isfinite(uc) and gc > 0 and uc > 0):
+            raise ValueError(f"jangt: inkling soft caps must be finite and positive, got {alpha!r}")
+        return (gc, uc)
+    return 0.0
+
+
+def f32_literal(v: float) -> str:
+    """Metal expression for the float32 nearest to v, bit-exact: the value MLX uses when it multiplies a float32 array
+    by the Python float."""
+    return f"as_type<float>({int(np.array(v, np.float32).view(np.uint32))}u)"
+
+
+def _f32_hex(v: float) -> str:
+    return format(int(np.array(v, np.float32).view(np.uint32)), "x")
+
+
+def act_clamp_metal(limit: float, g: str = "g", u: str = "u", act: str = "silu") -> str:
+    """Metal statements clamping g / u in place (empty when limit <= 0).
+    For 'bailing' (BailingMoeV3), gate is clamped AFTER SiLU while up is clamped in [-limit, limit]."""
+    if not limit > 0:
+        return ""
+    if check_act(act) == "bailing":
+        return f" {u} = metal::clamp({u}, {-float(limit)}f, {float(limit)}f);"
+    return f" {g} = metal::min({g}, {float(limit)}f); {u} = metal::clamp({u}, {-float(limit)}f, {float(limit)}f);"
+
+
+def act_value_metal(act: str, alpha=0.0, g: str = "g", u: str = "u", limit: float = 0.0) -> str:
+    """Metal float expression h(g, u) of the (already clamped) pre-activations."""
+    variant = check_act(act)
+    if variant == "oai":
+        return f"({g} / (1.0f + metal::fast::exp(-({f32_literal(alpha)} * {g})))) * ({u} + 1.0f)"
+    if variant == "inkling":
+        # precise tanh / exp, caps by their float32 bit patterns (vmlx-swift JANGTActivation.inkling, the same source)
+        gc, uc = (f32_literal(c) for c in act_param(act, alpha))
+        return (f"((metal::precise::tanh({g} / {gc}) * {gc}) * (1.0f / (1.0f + metal::precise::exp(-{g})))"
+                f" * (metal::precise::tanh({u} / {uc}) * {uc}))")
+    if variant == "bailing" and limit > 0:
+        return f"metal::min(({g} / (1.0f + metal::fast::exp(-{g}))), {float(limit)}f) * {u}"
+    return f"({g} / (1.0f + metal::fast::exp(-{g}))) * {u}"
+
+
+def act_tag(act: str, limit: float, alpha=0.0) -> str:
+    """Kernel-name suffix of an activation: '' (plain SiLU) and '_lim10p0' (clamped SiLU) as before; '_oai1p702_lim7p0';
+    '_ink<cg bits>_<cu bits>' (hex float32 bit patterns); '_bailing_lim4p0'. Every generated source variant needs its
+    own name: MLX caches compiled kernels by name."""
+    lim = "" if not limit > 0 else f"_lim{str(float(limit)).replace('.', 'p')}"
+    variant = check_act(act)
+    if variant == "oai":
+        return f"_oai{str(float(alpha)).replace('.', 'p').replace('-', 'm')}{lim}"
+    if variant == "inkling":
+        gc, uc = act_param(act, alpha)
+        return f"_ink{_f32_hex(gc)}_{_f32_hex(uc)}{lim}"
+    if variant == "bailing":
+        return f"_bailing{lim}" if lim else "_bailing"
+    return lim
+
+
+def act_mlx(g: mx.array, u: mx.array, act: str = "silu", limit: float = 0.0, alpha=0.0) -> mx.array:
+    """The same activation in MLX ops (unfused fallbacks and references); computes in the inputs' dtype."""
+    variant = check_act(act)
+    if variant == "bailing":
+        sg = g * mx.sigmoid(g)
+        if limit > 0:
+            sg = mx.minimum(sg, limit)
+            u = mx.clip(u, -limit, limit)
+        return sg * u
+    if limit > 0:
+        g = mx.minimum(g, limit)
+        u = mx.clip(u, -limit, limit)
+    if variant == "oai":
+        return g * mx.sigmoid(alpha * g) * (u + 1)
+    if variant == "inkling":
+        gc, uc = act_param(act, alpha)
+        return mx.tanh(g / gc) * gc * mx.sigmoid(g) * (mx.tanh(u / uc) * uc)
+    return g * mx.sigmoid(g) * u
+
+
 # ------------------------------------------------------------------------------------------- v3: JANGH qmv structure
 # Measured 2026-10-09: the SAME trellis decode inside MLX/JANGH's qmv_fast skeleton (row pointers formed once, pointer
 # increments per 512-value block, unrolled x loads, no per-iteration index math) runs at 519 GB/s on N0.5 gate+up K=2
@@ -543,8 +651,72 @@ def _blocks(kin: int, body: str, advance: str) -> str:
 
 @functools.lru_cache(maxsize=None)
 def _gu_v3(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str, limit: float = 0.0, rot_out: bool = False,
-           guard: bool = True, yz: bool = False):
+           guard: bool = True, yz: bool = False, act: str = "silu", alpha: float = 0.0):
     mu, isd = VL.code_stats(L, K); PL, adv, _ = _lane_geom(K, L)
+    # SwiGLU variant (act_value_metal): plain / clamped SiLU (GLM-5.3: silu(min(g, L)) * clip(u, -L, L), the JANGH tq_act
+    # rule; limit 0 = plain SwiGLU, N0.5) or SwiGLU-OAI (MiniMax-M3) or ERNIE/Inkling SiTU ("inkling").
+    clamp = act_clamp_metal(limit, act=act)
+    hval = act_value_metal(act, alpha, limit=limit)
+    ins = ["xr", "x", "idx", "kslots", "wg", "sg", "wu", "su_"] + (["ocol", "woutg", "woutu"] if n_out else [])
+    lim = act_tag(act, limit, alpha)
+    from vmlx_engine.jangh.kernels import swap_grid_yz
+
+    if not rot_out:
+        # Split-simdgroup fused gate+up: sg0 decodes gate (4 rows) and sg1 decodes up (same 4 rows),
+        # passing gate via 16-byte threadgroup memory. Halves live accumulators (8 vs 16 floats) and
+        # outlier registers, eliminating multi-row verify register spills while remaining bit-exact.
+        sg_body = f"""{_xload3(guard)}
+      {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+        half2 aa = half2(0.0h);
+        const device uint32_t* wr = wp + r * {W}u; {_tdot3(K, L, "wr", "aa")}
+        a0[r] += float(aa.x) * xi; a1[r] += float(aa.y) * xi;
+      }}"""
+        outl_split_pre = "" if n_out == 0 else f"""
+    float oo[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    if (lane < {n_out}u) {{ int c = ocol[(size_t)e * {n_out}u + lane];
+      if (c >= 0) {{ float xo = float(x[(size_t)t * {kin}u + uint(c)]);
+        {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+          float wov = (sgi == 0u) ? float(woutg[((size_t)e * {N}u + row0 + r) * {n_out}u + lane])
+                                  : float(woutu[((size_t)e * {N}u + row0 + r) * {n_out}u + lane]);
+          oo[r] = xo * wov; }} }} }}
+    {_UNROLL} for (uint r = 0; r < 4u; r++) oo[r] = simd_sum(oo[r]);"""
+        outl_split = "" if n_out == 0 else " v += oo[r];"
+        src = f"""
+    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint row0 = threadgroup_position_in_grid.y * 4u; uint ts = threadgroup_position_in_grid.z;
+    uint t = ts / kslots[0]; uint e = idx[ts];{outl_split_pre}
+    const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
+    const device uint32_t* wp = (sgi == 0u ? wg : wu) + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
+    const device float* xp = xr + (size_t)t * {kin}u + lane * 16u;
+    float a0[4], a1[4];
+    {_UNROLL} for (uint r = 0; r < 4u; r++) {{ a0[r] = 0.0f; a1[r] = 0.0f; }}
+    float se = 0.0f, so = 0.0f;
+    {_blocks(kin, sg_body, f"wp += {adv}u; xp += 512u;")}
+    float SE = simd_sum(se), SO = simd_sum(so);
+    threadgroup float g_sh[4];
+    float val[4];
+    {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+      float A0 = simd_sum(a0[r]), A1 = simd_sum(a1[r]);
+      if (lane == 0u) {{
+        float sc = (sgi == 0u) ? float(sg[(size_t)e * {N}u + row0 + r]) : float(su_[(size_t)e * {N}u + row0 + r]);
+        float v = ((A0 - {float(mu[0])}f * SE) * {float(isd[0])}f + (A1 - {float(mu[1])}f * SO) * {float(isd[1])}f) * sc;{outl_split}
+        val[r] = v;
+      }}
+    }}
+    if (sgi == 0u && lane == 0u) {{
+      {_UNROLL} for (uint r = 0; r < 4u; r++) g_sh[r] = val[r];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 1u && lane == 0u) {{
+      {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+        float g = g_sh[r], u = val[r];{clamp}
+        out[(size_t)ts * {N}u + row0 + r] = {odt}({hval});
+      }}
+    }}
+    """
+        return mx.fast.metal_kernel(name=f"jt4_gusg_k{kin}_n{N}_K{_kname(K)}_o{n_out}_w{W}_{xdt}_{odt}{lim}{'' if guard else '_ng'}{'_yz' if yz else ''}",
+                                    input_names=ins, output_names=["out"], source=swap_grid_yz(src) if yz else src)
+
     gu_body = f"""{_xload3(guard)}
       {_UNROLL} for (uint r = 0; r < 4u; r++) {{
         half2 ag = half2(0.0h), au = half2(0.0h);
@@ -562,26 +734,21 @@ def _gu_v3(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str, 
                                                    ou[r] = xo * float(woutu[((size_t)e * {N}u + row0 + r) * {n_out}u + lane]); }} }} }}
     {_UNROLL} for (uint r = 0; r < 4u; r++) {{ og[r] = simd_sum(og[r]); ou[r] = simd_sum(ou[r]); }}"""
     outl = "" if n_out == 0 else " g += og[r]; u += ou[r];"
-    # clamped SwiGLU (GLM-5.3: silu(min(g, L)) * clip(u, -L, L), the JANGH tq_act rule); limit 0 = plain SwiGLU (N0.5)
-    clamp = "" if not limit > 0 else f" g = metal::min(g, {float(limit)}f); u = metal::clamp(u, {-float(limit)}f, {float(limit)}f);"
     # rot_out (2026-10-10): 8 simdgroups x 4 rows = 32 rows = one Hadamard-32 block per threadgroup; the activations are
     # rotated in the epilogue (the JANGH down unit's input basis), removing the separate h32_rows dispatch per MoE layer.
     # Same butterfly as jangh.kernels.h32_rows (5 shuffle stages, 1/sqrt(32)).
-    if rot_out:
-        store = "hb[sgi * 4u + r] = (g / (1.0f + metal::fast::exp(-g))) * u;"
-        epi = f"""
+    store = f"hb[sgi * 4u + r] = {hval};"
+    epi = f"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgi == 0u) {{
       float v = hb[lane];
       for (ushort hh = 1; hh < 32; hh <<= 1) {{ float o = simd_shuffle_xor(v, hh); v = (lane & hh) ? (o - v) : (v + o); }}
       out[(size_t)ts * {N}u + threadgroup_position_in_grid.y * 32u + lane] = {odt}(v * 0.17677669529663687f);
     }}"""
-    else:
-        store = f"out[(size_t)ts * {N}u + row0 + r] = {odt}((g / (1.0f + metal::fast::exp(-g))) * u);"
-        epi = ""
     src = f"""
-    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;{"" if not rot_out else chr(10) + "    threadgroup float hb[32];"}
-    uint row0 = threadgroup_position_in_grid.y * {32 if rot_out else 8}u + sgi * 4u; uint ts = threadgroup_position_in_grid.z;
+    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    threadgroup float hb[32];
+    uint row0 = threadgroup_position_in_grid.y * 32u + sgi * 4u; uint ts = threadgroup_position_in_grid.z;
     uint t = ts / kslots[0]; uint e = idx[ts];{outl_pre}
     const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
     const device uint32_t* wp = wg + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
@@ -601,11 +768,7 @@ def _gu_v3(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str, 
       }}
     }}{epi}
     """
-    ins = ["xr", "x", "idx", "kslots", "wg", "sg", "wu", "su_"] + (["ocol", "woutg", "woutu"] if n_out else [])
-    lim = "" if not limit > 0 else f"_lim{str(float(limit)).replace('.', 'p')}"
-    ro = "_ro" if rot_out else ""
-    from vmlx_engine.jangh.kernels import swap_grid_yz
-    return mx.fast.metal_kernel(name=f"jt4_gu_k{kin}_n{N}_K{_kname(K)}_o{n_out}_w{W}_{xdt}_{odt}{lim}{ro}{'' if guard else '_ng'}{'_yz' if yz else ''}",
+    return mx.fast.metal_kernel(name=f"jt4_gu_k{kin}_n{N}_K{_kname(K)}_o{n_out}_w{W}_{xdt}_{odt}{lim}_ro{'' if guard else '_ng'}{'_yz' if yz else ''}",
                                 input_names=ins, output_names=["out"], source=swap_grid_yz(src) if yz else src)
 
 
@@ -654,9 +817,10 @@ def _down_v3(kin: int, N: int, K, L: int, n_out: int, kslots: int, W: int, hdt: 
 
 
 def gather_gate_up_swiglu_v3(xr, x, idx, U, out_dtype=mx.bfloat16, limit: float = 0.0, rot_out: bool = False,
-                             slot_fastest: bool = False):
+                             slot_fastest: bool = False, act: str = "silu", alpha: float = 0.0):
     """rot_out: return the activations already Hadamard-32 rotated (input basis of a JANGH down unit); N % 32 == 0.
-    slot_fastest: put the slot on grid axis y for multi-row calls (jangh.kernels.slot_fastest_enabled)."""
+    slot_fastest: put the slot on grid axis y for multi-row calls (jangh.kernels.slot_fastest_enabled).
+    act / alpha / limit: the SwiGLU variant (act_value_metal; default plain SiLU, clamped when limit > 0)."""
     from vmlx_engine.jangh.kernels import slot_fastest_enabled
     T, kin = x.shape; k = idx.shape[1]; N = U["gate"]["scale"].shape[1]; n_out = U["gate"]["n_out"]; W = int(U["gate"]["packed"].shape[-1])
     rot_out = bool(rot_out) and N % 32 == 0
@@ -664,10 +828,67 @@ def gather_gate_up_swiglu_v3(xr, x, idx, U, out_dtype=mx.bfloat16, limit: float 
     ins = [xr, x, idx.reshape(-1).astype(mx.uint32), mx.array([k], dtype=mx.uint32), U["gate"]["packed"], U["gate"]["scale"],
            U["up"]["packed"], U["up"]["scale"]] + ([U["gate"]["ocol"], U["gate"]["wout"], U["up"]["wout"]] if n_out else [])
     kern = _gu_v3(kin, N, U["K"], U["L"], n_out, W, _dt(x), {mx.bfloat16: "bfloat16_t", mx.float16: "half", mx.float32: "float"}[out_dtype], float(limit), rot_out,
-                   _fp16_guard(), yz)
-    tiles = N // 32 if rot_out else N // 8
+                   _fp16_guard(), yz, check_act(act), act_param(act, alpha))
+    tiles = N // 32 if rot_out else N // 4
     grid = (256 if rot_out else 64, T * k, tiles) if yz else (256 if rot_out else 64, tiles, T * k)
     return kern(inputs=ins, grid=grid, threadgroup=(256 if rot_out else 64, 1, 1), output_shapes=[(T * k, N)], output_dtypes=[out_dtype])[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _down_v3_par(kin: int, N: int, K, L: int, n_out: int, kslots: int, p_sg: int, W: int, hdt: str, guard: bool = True, yz: bool = False):
+    """Parallel-slot weighted down: p_sg simdgroups per TG split kslots across 4 output rows (zero 2nd kernel!)."""
+    mu, isd = VL.code_stats(L, K); PL, adv, _ = _lane_geom(K, L)
+    slots_per_sg = kslots // p_sg
+    dn_body = f"""{_xload3(guard)}
+        {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+          half2 ad = half2(0.0h);
+          const device uint32_t* wr = wp + r * {W}u; {_tdot3(K, L, "wr", "ad")}
+          d0[r] += float(ad.x) * xi; d1[r] += float(ad.y) * xi;
+        }}"""
+    outl_pre = "" if n_out == 0 else f"""
+      float od[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      if (lane < {n_out}u) {{ int c = ocol[(size_t)e * {n_out}u + lane];
+        if (c >= 0) {{ float ho = float(h[(size_t)ts * {kin}u + uint(c)]);
+          {_UNROLL} for (uint r = 0; r < 4u; r++) od[r] = ho * float(wout[((size_t)e * {N}u + row0 + r) * {n_out}u + lane]); }} }}
+      {_UNROLL} for (uint r = 0; r < 4u; r++) od[r] = simd_sum(od[r]);"""
+    outl = "" if n_out == 0 else " y += od[r];"
+    src = f"""
+    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint row0 = threadgroup_position_in_grid.y * 4u; uint t = threadgroup_position_in_grid.z;
+    const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
+    threadgroup float sg_buf[{p_sg}][4];
+    float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    uint sl0 = sgi * {slots_per_sg}u;
+    for (uint j = 0; j < {slots_per_sg}u; j++) {{
+      uint sl = sl0 + j;
+      uint ts = t * {kslots}u + sl; uint e = idx[ts]; float wgt = float(rw[ts]);{outl_pre}
+      const device uint32_t* wp = wd + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
+      const device float* xp = hr + (size_t)ts * {kin}u + lane * 16u;
+      float d0[4], d1[4];
+      {_UNROLL} for (uint r = 0; r < 4u; r++) {{ d0[r] = 0.0f; d1[r] = 0.0f; }}
+      float se = 0.0f, so = 0.0f;
+      {_blocks(kin, dn_body, f"wp += {adv}u; xp += 512u;")}
+      float SE = simd_sum(se), SO = simd_sum(so);
+      {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+        float D0 = simd_sum(d0[r]), D1 = simd_sum(d1[r]);
+        float y = ((D0 - {float(mu[0])}f * SE) * {float(isd[0])}f + (D1 - {float(mu[1])}f * SO) * {float(isd[1])}f) * sd[(size_t)e * {N}u + row0 + r];{outl}
+        acc[r] = fma(wgt, y, acc[r]);
+      }}
+    }}
+    if (lane == 0u) {{ {_UNROLL} for (uint r = 0; r < 4u; r++) sg_buf[sgi][r] = acc[r]; }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0u && lane == 0u) {{
+      {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+        float tot = sg_buf[0][r];
+        {_UNROLL} for (uint s = 1u; s < {p_sg}u; s++) tot += sg_buf[s][r];
+        out[(size_t)t * {N}u + row0 + r] = tot;
+      }}
+    }}
+    """
+    ins = ["hr", "h", "idx", "rw", "wd", "sd"] + (["ocol", "wout"] if n_out else [])
+    from vmlx_engine.jangh.kernels import swap_grid_yz
+    return mx.fast.metal_kernel(name=f"jt4_dnp_k{kin}_n{N}_K{_kname(K)}_o{n_out}_s{kslots}_p{p_sg}_w{W}_{hdt}{'' if guard else '_ng'}{'_yz' if yz else ''}",
+                                input_names=ins, output_names=["out"], source=swap_grid_yz(src) if yz else src)
 
 
 def gather_down_weighted_v3(hr, h, idx, rw, U, slot_fastest: bool = False):
@@ -676,6 +897,12 @@ def gather_down_weighted_v3(hr, h, idx, rw, U, slot_fastest: bool = False):
     yz = bool(slot_fastest) and T > 1 and slot_fastest_enabled()
     ins = [hr, h, idx.reshape(-1).astype(mx.uint32), rw.reshape(-1).astype(mx.float32), U["down"]["packed"], U["down"]["scale"]] + \
           ([U["down"]["ocol"], U["down"]["wout"]] if n_out else [])
+    if T <= 8 and k >= 8 and N % 4 == 0 and (k % 5 == 0 or k % 4 == 0):
+        p_sg = 5 if (k % 5 == 0) else 4
+        kern = _down_v3_par(kin, N, U["K_dn"], U["L"], n_out, k, p_sg, W, _dt(h), _fp16_guard(), yz)
+        tg = p_sg * 32
+        return kern(inputs=ins, grid=(tg, T, N // 4) if yz else (tg, N // 4, T), threadgroup=(tg, 1, 1),
+                    output_shapes=[(T, N)], output_dtypes=[mx.float32])[0]
     kern = _down_v3(kin, N, U["K_dn"], U["L"], n_out, k, W, _dt(h), _fp16_guard(), yz)
     return kern(inputs=ins, grid=(64, T, N // 8) if yz else (64, N // 8, T), threadgroup=(64, 1, 1),
                 output_shapes=[(T, N)], output_dtypes=[mx.float32])[0]

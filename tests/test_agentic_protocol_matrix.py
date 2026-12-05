@@ -35,6 +35,39 @@ def test_python_canonical_json_preserves_integral_float_bytes():
     )
 
 
+def test_wait_for_idle_reads_engine_owned_lifecycle_without_scheduler(monkeypatch):
+    idle = {
+        "schema": "vmlx-request-lifecycle-v1",
+        "available": True,
+        "active_request_count": 0,
+        "engine_collector_count": 0,
+        "scheduler_waiting_count": 0,
+        "scheduler_running_count": 0,
+        "terminal_cleanup_pending": False,
+    }
+    states = iter(
+        [
+            {**idle, "active_request_count": 1, "engine_collector_count": 1},
+            {**idle, "terminal_cleanup_pending": True},
+            idle,
+        ]
+    )
+    monkeypatch.setattr(
+        matrix.requests,
+        "get",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status_code=200,
+            json=lambda: {"status": "healthy", "request_lifecycle": next(states)},
+        ),
+    )
+    result = matrix.wait_for_idle("http://127.0.0.1:1/health", timeout=2)
+
+    assert result["idle"] is True
+    assert len(result["samples"]) == 3
+    assert result["samples"][-1]["num_running"] is None
+    assert result["samples"][-1]["request_lifecycle"] == idle
+
+
 def _identity_repo(tmp_path: Path) -> tuple[Path, dict]:
     repo_root = tmp_path / "repo"
     package_json = repo_root / matrix.FILE_INFO_PATH
@@ -1502,6 +1535,29 @@ def test_first_tool_prompt_is_base_independent():
     assert "direct" not in prompt.lower()
     assert "gateway" not in prompt.lower()
     assert "agentic/" not in prompt.lower()
+
+
+def test_native_effort_recovery_preserves_provider_request_shapes():
+    chat = matrix.build_recovery_request(
+        "chat", "served-model", "stream", "marker", 768,
+        native_reasoning_effort="low",
+    )
+    responses = matrix.build_recovery_request(
+        "responses", "served-model", "nonstream", "marker", 768,
+        native_reasoning_effort="medium",
+    )
+    ollama = matrix.build_recovery_request(
+        "ollama", "served-model", "stream", "marker", 768,
+        native_reasoning_effort="low",
+    )
+    legacy = matrix.build_recovery_request(
+        "chat", "served-model", "stream", "marker", 128
+    )
+
+    assert chat["enable_thinking"] is True and chat["reasoning_effort"] == "low"
+    assert responses["enable_thinking"] is True and responses["reasoning"] == {"effort": "medium"}
+    assert ollama["think"] is True and "reasoning_effort" not in ollama
+    assert legacy["enable_thinking"] is False and "reasoning_effort" not in legacy
 
 
 def test_build_request_uses_native_tool_choice_shapes_without_hosts():

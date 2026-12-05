@@ -6,6 +6,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tests.cross_matrix import release_regression_manifest
 from tests.cross_matrix.run_release_regression_manifest import build_manifest_artifact
 from tests.cross_matrix.release_regression_manifest import (
@@ -565,25 +567,11 @@ def _write_passing_dev_ui_proof_artifacts(root: Path) -> None:
                     },
                     "serverCacheUi": {
                         "visible": True,
-                        "labels": [
-                            "Enable Prefix Cache",
-                            "In-Memory Paged Cache (RAM) — Locked Off",
-                            "Block Disk Cache (SSD / L2)",
-                            "Enable Disk Cache",
-                            "Stored Cache Quantization",
-                        ],
-                        "afterBlockDiskToggle": {
-                            "enablePrefixCache": True,
-                            "usePagedCache": False,
-                            "enableBlockDiskCache": True,
-                            "enableDiskCache": False,
-                        },
-                        "afterDiskToggle": {
-                            "enablePrefixCache": True,
-                            "usePagedCache": False,
-                            "enableBlockDiskCache": False,
-                            "enableDiskCache": True,
-                        },
+                        "labels": ["SSD cache", "RAM cache"],
+                        "afterSsdOnly": {"ssdCache": True, "ramCache": False},
+                        "afterRamOnly": {"ssdCache": False, "ramCache": True},
+                        "afterBoth": {"ssdCache": True, "ramCache": True},
+                        "afterNone": {"ssdCache": False, "ramCache": False},
                     },
                 }
             )
@@ -903,11 +891,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -964,10 +951,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -1002,10 +989,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
             proof["persistedToolsByMessage"] = [
@@ -1068,11 +1055,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -1104,11 +1090,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -1147,11 +1132,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -1175,11 +1159,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -1199,11 +1182,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -1224,11 +1206,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith(
@@ -1276,11 +1257,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
         if row["proof"].endswith("hy3-jangtq2-responses-reasoning-20260527-proof.json"):
@@ -1305,11 +1285,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
             proof["media"] = {
@@ -1353,11 +1332,10 @@ def _write_passing_real_ui_live_model_proof_artifacts(root: Path) -> None:
                 "requested": True,
                 "verified": True,
                 "labels": [
-                    "Enable Prefix Cache",
-                    "In-Memory Paged Cache (RAM)",
-                    "Block Disk Cache (SSD / L2)",
-                    "Enable Disk Cache",
-                    "Stored Cache Quantization",
+                    "SSD cache",
+                    "SSD Cache Size (% of disk)",
+                    "RAM cache",
+                    "RAM Cache Size (% of RAM)",
                 ],
             }
             proof["persistedToolsByMessage"] = [
@@ -16421,6 +16399,87 @@ def _scoped_prepackage_fixture(tmp_path, monkeypatch):
     return runner, root, path, data, provenance
 
 
+def test_scoped_prepackage_accepts_complete_chat_wire_and_rejects_partial(tmp_path, monkeypatch):
+    runner, *_ = _scoped_prepackage_fixture(tmp_path, monkeypatch)
+
+    def chunk(response_id, delta, finish=None):
+        event = {"id": response_id, "object": "chat.completion.chunk",
+                 "choices": [{"delta": delta, "finish_reason": finish}]}
+        return b"data: " + json.dumps(event).encode() + b"\n\n"
+
+    text = chunk("chatcmpl-real", {"content": "complete"})
+    done = chunk("chatcmpl-real", {}, "stop") + b"data: [DONE]\n\n"
+    assert runner._is_completed_chat_stream(text + done)
+    assert not runner._is_completed_chat_stream(text)
+    assert not runner._is_completed_chat_stream(done)
+    assert not runner._is_completed_chat_stream(chunk("another", {"content": "complete"}) + done)
+
+
+@pytest.mark.parametrize("campaign", ["runtime", "ripple", "inkling", "v1686"])
+def test_scoped_runtime_campaign_retains_each_model_and_rejects_failed_turns(tmp_path, monkeypatch, campaign):
+    runner, root, path, data, provenance = _scoped_prepackage_fixture(tmp_path, monkeypatch)
+    scopes = {
+        "runtime": (
+            runner.SCOPED_RUNTIME_SCHEMA, runner.SCOPED_RUNTIME_MODELS,
+            runner.SCOPED_REQUIRED_RECEIPTS | runner.SCOPED_DFLASH_RECEIPTS | runner.SCOPED_DSPARK_RECEIPTS,
+        ),
+        "ripple": (runner.SCOPED_RIPPLE_SCHEMA, runner.SCOPED_RIPPLE_MODELS, runner.SCOPED_RIPPLE_RECEIPTS),
+        "inkling": (runner.SCOPED_INKLING_SCHEMA, runner.SCOPED_INKLING_MODELS, runner.SCOPED_INKLING_RECEIPTS),
+        "v1686": (runner.SCOPED_V1686_SCHEMA, runner.SCOPED_V1686_MODELS, runner.SCOPED_V1686_RECEIPTS),
+    }
+    schema, models, required = scopes[campaign]
+    data.update(schema=schema, models=sorted(models))
+    data['receipts'] = {k: v for k, v in data['receipts'].items() if k in required}
+
+    def write(name, value):
+        p = path.parent / name
+        p.write_text(value if isinstance(value, str) else json.dumps(value))
+        return {"path": name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+
+    for owner in required - data['receipts'].keys():
+        entry = json.loads(json.dumps(data['receipts']['CACHE_API']))
+        original = json.loads((path.parent / entry['receipt']['path']).read_text())
+        original['owner'] = owner
+        entry['receipt'] = write(owner + '.json', original)
+        data['receipts'][owner] = entry
+    stream = write('completed.sse', 'data: {"type":"response.output_text.delta","delta":"fixture"}\n\n'
+                   'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
+    raw, image, _ = data['receipts']['CACHE_API']['artifacts']
+    row = {'status': 'PASS', 'active_gaps': [], 'source_commit': 'a' * 40,
+           'bundle_config_sha256': 'b' * 64, 'runtime_identity': raw, 'review': raw,
+           'retention_decision': raw, 'modalities': raw,
+           'turns': [{'status': 'PASS', 'visual': image, 'api': stream, 'review': raw} for _ in range(3)]}
+    scope = {'models': data['models'], 'required_receipts': sorted(required),
+             'authority': 'explicit campaign', 'limits': 'paired source-bound rows',
+             'model_evidence': {name: json.loads(json.dumps(row)) for name in data['models']}}
+
+    def validate():
+        data['scope_document'] = write('scope.json', scope)
+        path.write_text(json.dumps(data))
+        return runner.validate_scoped_prepackage(root, path, provenance=provenance, expected_version='1.6.74')
+
+    assert validate()['status'] == 'pass'
+    for name in data['models']:
+        removed = scope['model_evidence'].pop(name)
+        assert validate()['status'] == 'fail'
+        scope['model_evidence'][name] = removed
+        removed['active_gaps'] = ['image accuracy unresolved']
+        assert validate()['status'] == 'fail'
+        removed['active_gaps'] = []
+        removed['turns'][1]['status'] = 'FAIL'
+        assert validate()['status'] == 'fail'
+        removed['turns'][1]['status'] = 'PASS'
+        turn = removed['turns'].pop()
+        assert validate()['status'] == 'fail'
+        removed['turns'].append(turn)
+    selected = scope['model_evidence'][data['models'][0]]
+    selected['turns'][0]['api'] = raw
+    assert validate()['status'] == 'fail'
+    selected['turns'][0]['api'] = stream
+    (path.parent / stream['path']).write_text('truncated')
+    assert validate()['status'] == 'fail'
+
+
 def test_scoped_prepackage_validates_bound_evidence_only(tmp_path, monkeypatch):
     runner, root, path, data, provenance = _scoped_prepackage_fixture(tmp_path, monkeypatch)
     result = runner.validate_scoped_prepackage(root, path, provenance=provenance, expected_version="1.6.74")
@@ -16678,3 +16737,56 @@ def test_scoped_dsv41_completed_stream_rejects_truncation_and_summaries():
     assert not _is_completed_responses_stream(b'data: {"type":"response.output_text.delta","delta":"hi"}\n')
     assert not _is_completed_responses_stream(b'data: {"type":"response.completed"}\n')
     assert not _is_completed_responses_stream(b'data: null\n')
+
+
+def test_scoped_runtime_checkpoint_keeps_functional_owners_and_rejects_gaps(tmp_path, monkeypatch):
+    runner, root, path, data, provenance = _scoped_prepackage_fixture(tmp_path, monkeypatch)
+    required = runner.SCOPED_CHECKPOINT_RECEIPTS
+    data.update(schema=runner.SCOPED_CHECKPOINT_SCHEMA, models=sorted(runner.SCOPED_CHECKPOINT_MODELS))
+
+    def write(name, value):
+        p = path.parent / name
+        p.write_text(value if isinstance(value, str) else json.dumps(value))
+        return {"path": name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+
+    data['receipts'] = {k: v for k, v in data['receipts'].items() if k in required}
+    for owner in required - data['receipts'].keys():
+        entry = json.loads(json.dumps(data['receipts']['CACHE_API']))
+        original = json.loads((path.parent / entry['receipt']['path']).read_text())
+        original['owner'] = owner
+        entry['receipt'] = write(owner + '.json', original)
+        data['receipts'][owner] = entry
+    stream = write('completed.sse', 'data: {"type":"response.output_text.delta","delta":"fixture"}\n\n'
+                   'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
+    raw, image, _ = data['receipts']['CACHE_API']['artifacts']
+    row = {'status': 'PASS', 'active_gaps': [], 'source_commit': 'a' * 40,
+           'bundle_config_sha256': 'b' * 64, 'runtime_identity': raw, 'review': raw,
+           'retention_decision': raw, 'modalities': raw,
+           'turns': [{'status': 'PASS', 'visual': image, 'api': stream, 'review': raw} for _ in range(3)]}
+    scope = {'models': data['models'], 'required_receipts': sorted(required),
+             'authority': 'explicit checkpoint', 'limits': 'media observations retained',
+             'checkpoint_focus': 'deepseek-minimax-text-tools-cache-adaptive',
+             'media_quality_authority': 'user accepts imperfect multimodal quality',
+             'text_tool_gaps': [],
+             'model_evidence': {name: json.loads(json.dumps(row)) for name in data['models']}}
+
+    def validate():
+        data['scope_document'] = write('scope.json', scope)
+        path.write_text(json.dumps(data))
+        return runner.validate_scoped_prepackage(root, path, provenance=provenance, expected_version='1.6.74')
+
+    assert validate()['status'] == 'pass'
+    saved = scope['model_evidence'].pop('minimax-m31-janght')
+    assert validate()['status'] == 'fail'
+    scope['model_evidence']['minimax-m31-janght'] = saved
+    scope['text_tool_gaps'] = ['wrong tool result']
+    assert validate()['status'] == 'fail'
+    scope['text_tool_gaps'] = []
+    scope['media_quality_authority'] = ''
+    assert validate()['status'] == 'fail'
+    scope['media_quality_authority'] = 'explicit user decision'
+    saved['turns'][0]['status'] = 'FAIL'
+    assert validate()['status'] == 'fail'
+    saved['turns'][0]['status'] = 'PASS'
+    del data['receipts']['DSPARK_DEFAULTS']
+    assert validate()['status'] == 'fail'

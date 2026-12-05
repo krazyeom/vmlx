@@ -534,7 +534,9 @@
       "braveGetKey": "Ottieni una chiave API gratuita →",
       "reviewSaved": "Controlla le impostazioni della chat salvate",
       "modelDefaultWithValue": "{value} (modello predefinito)",
-      "exactValueAria": "{label} valore esatto"
+      "exactValueAria": "{label} valore esatto",
+      "effortHelpDsv41": "DeepSeek V4.1 reads a reasoning budget from 1 to 100 while thinking is on: Low 50, Medium 62, High 75, Extra High 88, Max 100. Default is the model's own High (75). Ignored when thinking is Off.",
+      "effortHelpMinimaxM3": "MiniMax M3.1 receives the level as an <effort> tag in its prompt, with Adaptive as well as On. Default sends no tag and lets the model choose."
     },
     "input": {
       "dropOverlay": "Rilascia un'immagine, un video, un audio o un file di testo da allegare",
@@ -656,7 +658,11 @@
       "totalTitle": "Tempo totale della richiesta",
       "ppsLabel": "~{speed}pp/s",
       "cachedPpsLabel": "{speed} pp/s memorizzati nella cache",
-      "cachedPpsTitle": "Velocità di riutilizzo prefisso-cache: l'intero prompt, compresi i token ripristinati dalla cache, diviso per il tempo trascorso al primo token (prima richiesta del turno). Confrontalo con pp/s per vedere cosa ha salvato la cache."
+      "cachedPpsTitle": "Velocità di riutilizzo prefisso-cache: l'intero prompt, compresi i token ripristinati dalla cache, diviso per il tempo trascorso al primo token (prima richiesta del turno). Confrontalo con pp/s per vedere cosa ha salvato la cache.",
+      "decodeTimingUnavailable": "Decode rate unavailable. The stream had no measurable interval between tokens.",
+      "passLabel": "Request {n}",
+      "passAfterToolsLabel": "Request {n} after {tools}",
+      "passTitle": "One model request of this tool exchange: its own TTFT, prefill speed and cache reuse."
     },
     "message": {
       "tokenCount": "gettoni {n}"
@@ -1121,7 +1127,39 @@
       "useBundledDflash2": "Utilizza il drafter DFlash2 in bundle ({{name}})",
       "useBundledDflash2Tooltip": "Attivo per impostazione predefinita quando il bundle del modello include un drafter DFlash2. Un modello Draft inserito di seguito ha la precedenza. Disattivato = viene utilizzato invece l'MTP nativo del pacchetto (Adaptive/AR).",
       "nativeMtpOffForDrafter": "L'MTP nativo è disattivato mentre è selezionato un drafter DFlash2 (i due non possono condividere un passaggio di decodifica). Cancella il modello Draft o disattiva il drafter in bundle per utilizzare nuovamente Adaptive MTP.",
-      "dflash2AdaptiveBlockNote": "DFlash2 seleziona la sua larghezza di verifica in modo adattivo. L'impostazione iniziale della larghezza della bozza non viene applicata."
+      "dflash2AdaptiveBlockNote": "DFlash2 seleziona la sua larghezza di verifica in modo adattivo. L'impostazione iniziale della larghezza della bozza non viene applicata.",
+      "ssdCache": "SSD cache",
+      "ssdCacheTooltip": "Saves processed prompts and completed assistant/tool-call turns to your SSD (including during per-tool-call terminal waits and hybrid KDA/SSM/Mamba checkpoints) with zero extra resident RAM, so follow-up tool results, multi-turn chats, and restarts skip re-prefilling them. Uses at most the share of the disk set below; the oldest entries are evicted first when full.",
+      "ramCache": "RAM cache",
+      "ramCacheTooltip": "Keeps processed prompts in memory. The cache grows with each turn of a conversation and removes the oldest entries once it reaches the share of RAM set below. With SSD cache also on, hits come from RAM and the SSD copy survives restarts.",
+      "ramCacheMaxPercent": "RAM Cache Size (% of RAM)",
+      "ramCacheMaxPercentTooltip": "Largest share of RAM the cache may use, measured against the memory still free once the model is loaded. Oldest entries are removed first when it is reached.",
+      "cacheOffNote": "No cache: every message is processed from scratch. Turn on SSD cache or RAM cache to reuse earlier prompts.",
+      "ssdOnlyLaneNote": "This model keeps its reusable prompts on SSD only; it does not add a RAM copy next to them.",
+      "useBundledDsparkTextLaneTooltip": "On by default when the model bundle ships a DSpark drafter; bundles without one decode normally. The model verifies every drafted token. Continuous batching and the cache settings stay as configured. Off = plain decoding.",
+      "bundledDfly2Active": "This bundle includes a DFly2 drafter ({{name}}), active by default with zero extra KV cache and adaptive verification width. Turn it off under Speculative Decoding.",
+      "bundledDfly2Available": "This bundle includes a DFly2 drafter ({{name}}), currently not selected. Enable it under Speculative Decoding.",
+      "dfly2FastVerify": "Fast DFly2 verification",
+      "dfly2FastVerifyTooltip": "Verify several draft tokens together. This can increase throughput and change greedy output. Leave off for one-token target verification.",
+      "lyberDfly2Tooltip": "Use the bundled DFly2 text drafter with one active request. The RAM and SSD cache choices apply to tool continuations.",
+      "useBundledDfly2": "Use the bundled DFly2 drafter ({{name}})",
+      "useBundledDfly2TextLaneTooltip": "On by default when the model bundle ships inline DFly2 layers. Reuses the target model's KV cache with zero extra KV memory and adapts draft width automatically for both text and vision prompts. Continuous batching and exact-typed cache settings stay as configured. Off = plain decoding.",
+      "jitDisabledFp8Kv": "Whole-model JIT is disabled when Native FP8 KV Cache is active; fused Metal FP8 SDPA and M5 NAX Flash Attention kernels run directly.",
+      "fp8KvCache": "Native FP8 KV Cache (E4M3FN)",
+      "fp8KvCacheTooltip": "Live GPU E4M3FN attention KV cache (~1.94x smaller KV RAM and SSD footprint, fused 1-simdgroup GQA decode, hardware MMA speculative verify, and M5 NAX Flash Prefill). Click '?' for full hybrid-SSM, sliding-window, and VLM compatibility details.",
+      "fp8KvCacheAuto": "Auto (enable when checkpoint declares FP8 KV scales)",
+      "fp8KvCacheAutoDetected": "Auto (checkpoint FP8 KV scales detected — enabled)",
+      "fp8KvCacheOn": "Force On — Native E4M3FN FP8 KV Cache",
+      "fp8KvCacheOff": "Force Off — Full BF16 / FP16 KV Cache",
+      "fp8KvCompatTitle": "Native FP8 KV Cache Compatibility Guide",
+      "fp8KvCompatOverview": "Native FP8 KV Cache stores live attention K/V tensors in 1-byte E4M3FN with per-token-head scales (or calibrated checkpoint k_scale/v_scale) and executes fused Metal FP8 SDPA during decode, multi-row speculative verification, and prefill (~1.94x smaller KV RAM and SSD footprint).",
+      "fp8KvCompatHybrid": "Hybrid SSM / Mamba / GDN Safety (Nemotron-H, Qwen3.5/3.6/3.8, LFM2.5/3): Linear/recurrent companion layers (ArraysCache, MambaCache) remain exact full precision while attention KVCache slots use Fp8KVCache, preserving async reasoning on/off rederivation.",
+      "fp8KvCompatSliding": "Sliding-Window & Vision-Language (Gemma 4, Mistral 4, Qwen-VL, LFM-VL): Sliding layers automatically use temporal RotatingFp8KVCache with zero-copy prompt-boundary capture, and VLM multimodal attention routes transparently through _Fp8KVView.",
+      "fp8KvCompatTiers": "Continuous Batching & Persistence: BatchFp8KVCache handles left-padded multi-sequence batching natively on GPU; Paged RAM, Block-Disk L2, Prompt L2, and DFlash2/DSpark Session SSD delta chains all store native FP8 KV directly without BF16 expansion.",
+      "fp8KvCompatComposite": "Note: Custom non-KV compressed attention architectures (DeepSeek-V4 SWA+CSA/HCA, MiniMax-M3 sparse MSA, Lyber-HY4 / Hy4-flash MLA, GLM-5.3 KDA/MLA/DSA, ERNIE-5.5, openPangu, ZAYA CCA, and JANGTQ TurboQuant) automatically retain their own native compressed caches.",
+      "fp8KvDisabledTurboQuant": "This bundle uses calibrated TurboQuant KV compression; Native FP8 KV Cache is bypassed automatically.",
+      "fp8KvDisabledComposite": "This architecture uses a custom compressed/sparse attention cache (MLA/MSA/CSA/CCA) and keeps its native cache format automatically.",
+      "fp8WeightsDetectedNote": "Detected native {{scheme}} weight metadata from config.json / safetensors headers (loaded directly without BF16 weight expansion)."
     },
     "create": {
       "title": "Crea sessione",

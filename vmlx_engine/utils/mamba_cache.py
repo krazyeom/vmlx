@@ -662,7 +662,7 @@ def patch_mlx_lm_for_mamba():
         from mlx_lm.models.cache import MambaCache as OrigMambaCache
     except ImportError:
         OrigMambaCache = ArraysCache  # Fallback
-    from mlx_lm.generate import BatchKVCache, BatchRotatingKVCache
+    from mlx_lm.models.cache import BatchKVCache, BatchRotatingKVCache
 
     # Patch ArraysCache.make_mask to accept **kwargs.
     # mlx-lm's base.py calls make_mask(N, return_array=..., window_size=...)
@@ -674,9 +674,6 @@ def patch_mlx_lm_for_mamba():
             return _orig_ac_make_mask(self, N)
         ArraysCache.make_mask = _ac_make_mask_compat
         logger.debug("Patched ArraysCache.make_mask to accept **kwargs")
-
-    # Store original function
-    _original_make_cache = gen_module._make_cache
 
     def _patched_make_cache(model, left_padding, max_kv_size=None):
         """
@@ -694,15 +691,28 @@ def patch_mlx_lm_for_mamba():
                 return type(c)()
             if _is_tq_batch_api(c):
                 return c
+            if type(c).__name__ == "Fp8KVCache":
+                from ..cache.fp8_kv_cache import BatchFp8KVCache
+
+                return BatchFp8KVCache(
+                    left_padding,
+                    k_scale=getattr(c, "fixed_k_scale", None),
+                    v_scale=getattr(c, "fixed_v_scale", None),
+                )
             if _is_kv_like(c):
                 return BatchKVCache(left_padding)
             elif _QuantizedKVCache is not None and isinstance(c, _QuantizedKVCache):
                 # QuantizedKVCache → BatchKVCache (dequantize at batch boundary)
                 return BatchKVCache(left_padding)
-            elif isinstance(c, OrigMambaCache):
+            elif isinstance(c, OrigMambaCache) and type(c).__name__ not in (
+                "Ling32KDACache",
+                "Glm5KDACache",
+            ):
                 # Handle MambaCache/ArraysCache -> BatchMambaCache
                 num_arrays = len(c.cache) if c.cache else 2
                 return BatchMambaCache(size=num_arrays, left_padding=left_padding)
+            elif type(c).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+                return c
             elif isinstance(c, RotatingKVCache):
                 return BatchRotatingKVCache(c.max_size, left_padding)
             elif isinstance(c, CacheList):
@@ -769,7 +779,11 @@ def patch_mlx_lm_for_mamba():
         batch_cache = []
         for i in range(len(caches[0])):
             layer_cache = caches[0][i]
-            if _QuantizedKVCache is not None and isinstance(layer_cache, _QuantizedKVCache):
+            if type(layer_cache).__name__ == "Fp8KVCache":
+                from ..cache.fp8_kv_cache import BatchFp8KVCache
+
+                cache = BatchFp8KVCache.merge([c[i] for c in caches])
+            elif _QuantizedKVCache is not None and isinstance(layer_cache, _QuantizedKVCache):
                 # Dequantize all layers before merging as regular KVCache
                 dequantized = [_dequantize_layer(c[i]) for c in caches]
                 cache = BatchKVCache.merge(dequantized)
@@ -807,6 +821,8 @@ def patch_mlx_lm_for_mamba():
                 cache = BatchKVCache.merge(to_merge)
             elif isinstance(layer_cache, RotatingKVCache):
                 cache = BatchRotatingKVCache.merge([c[i] for c in caches])
+            elif type(layer_cache).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+                cache = type(layer_cache).merge([c[i] for c in caches])
             elif isinstance(layer_cache, (OrigMambaCache, BatchMambaCache)):
                 cache = BatchMambaCache.merge([c[i] for c in caches])
             elif isinstance(layer_cache, ArraysCache):
@@ -892,7 +908,7 @@ def patch_mlx_lm_for_mamba():
     # ------------------------------------------------------------------
     _original_extend_cache = gen_module._extend_cache
 
-    _BATCH_NATIVE = ("BatchKVCache", "BatchRotatingKVCache", "BatchMambaCache")
+    _BATCH_NATIVE = ("BatchKVCache", "BatchRotatingKVCache", "BatchMambaCache", "BatchFp8KVCache")
 
     def _tq_decode_to_batch_kv(layer):
         """Decode a TurboQuant layer to a float BatchKVCache.
@@ -925,6 +941,10 @@ def patch_mlx_lm_for_mamba():
         name = type(layer).__name__
         if name in _BATCH_NATIVE:
             return layer
+        if name == "Fp8KVCache":
+            from ..cache.fp8_kv_cache import BatchFp8KVCache
+
+            return BatchFp8KVCache.merge([layer])
         if name == _TQ_CLASS_NAME:
             return _tq_decode_to_batch_kv(layer)
         if _QuantizedKVCache is not None and isinstance(layer, _QuantizedKVCache):
@@ -933,6 +953,8 @@ def patch_mlx_lm_for_mamba():
             return BatchRotatingKVCache.merge([layer])
         if isinstance(layer, KVCache):
             return BatchKVCache.merge([layer])
+        if name in ("Ling32KDACache", "Glm5KDACache"):
+            return layer
         if isinstance(layer, (OrigMambaCache, BatchMambaCache)):
             return (
                 layer
@@ -1277,16 +1299,22 @@ def _patch_prompt_cache_sync():
             if max_padding > 0 or len(tokens) > 1:
                 for c in self.prompt_cache:
                     c.prepare(lengths=lengths, right_padding=padding)
+            from .prefill_fastpath import (
+                eval_prefill_cache_in_place,
+                forward_prefill_discard_logits,
+            )
+
             while tokens_arr.shape[1] > 0:
                 n_to_process = min(self.prefill_step_size, tokens_arr.shape[1])
-                self.model(tokens_arr[:, :n_to_process], cache=self.prompt_cache)
-                # Drain on the active stream — caller is inside a
-                # `with mx.stream(self._stream)` context (mlx_lm sets one)
-                # OR in the worker-thread default stream when called from
-                # vmlx scheduler. Either way, synchronize() with no
-                # explicit stream blocks until the active stream's queue
-                # is empty. No cross-thread stream lookup, no Stream(gpu, N)
-                # error on DSV4 / JANGTQ bundles.
+                forward_prefill_discard_logits(
+                    self.model,
+                    tokens_arr[:, :n_to_process],
+                    self.prompt_cache,
+                )
+                # Materialize updated KV/SSM cache buffers on this stream BEFORE
+                # synchronize/clear_cache; otherwise MLX builds one giant multi-chunk
+                # lazy graph across the entire prompt and clear_cache frees 0 bytes.
+                eval_prefill_cache_in_place(self.prompt_cache)
                 if hasattr(mx, "synchronize"):
                     mx.synchronize()
                 if hasattr(mx, "clear_cache"):

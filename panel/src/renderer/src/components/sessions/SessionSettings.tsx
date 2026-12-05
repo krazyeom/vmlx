@@ -39,6 +39,7 @@ import {
   cacheTypeRequiresPaged,
 } from '../../../../shared/cacheTypeCapabilities'
 import { computeEffectiveJit, resolveRequestedJit } from '../../../../shared/jitPolicy'
+import { buildFp8KvCacheLaunchArgs, isFp8KvCacheEffective } from '../../../../shared/fp8KvCachePolicy'
 import {
   filterAdditionalArgs,
   finitePositiveInteger,
@@ -125,6 +126,7 @@ const TEXT_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--max-cache-blocks',
   '--kv-cache-quantization',
   '--kv-cache-group-size',
+  '--fp8-kv-cache',
   '--max-num-seqs',
   '--prefill-batch-size',
   '--prefill-step-size',
@@ -163,6 +165,7 @@ const TEXT_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--speculative-model',
   '--no-bundled-dflash2',
   '--dspark',
+  '--dfly2-verify',
   '--num-draft-tokens',
   '--native-mtp-depth',
   '--native-mtp-depth-policy',
@@ -209,6 +212,7 @@ const DSV4_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--max-cache-blocks',
   '--kv-cache-quantization',
   '--kv-cache-group-size',
+  '--fp8-kv-cache',
   '--max-num-seqs',
   '--prefill-batch-size',
   '--prefill-step-size',
@@ -252,6 +256,7 @@ const DSV4_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--speculative-model',
   '--no-bundled-dflash2',
   '--dspark',
+  '--dfly2-verify',
   '--num-draft-tokens',
   '--native-mtp-depth',
   '--native-mtp-depth-policy',
@@ -295,7 +300,7 @@ export function buildCommandPreview(
   detectedDflash2Path = '',
   hasBundledDrafter = false,
   explicitDflash2?: boolean,
-  bundledDspark: false | { default: boolean } = false,
+  bundledDspark: false | { default: boolean; textLane?: boolean } = false,
 ): string {
   const parts = ['vmlx-engine serve', modelPath]
   const requestedDistributed = !!(config as any).distributedEnabled
@@ -323,6 +328,12 @@ export function buildCommandPreview(
         : false
   const zayaCcaActive = isZayaCcaFamily(detectedFamily)
   const turboQuantActive = !!detected?.isTurboQuant
+  const fp8KvActive = isFp8KvCacheEffective({
+    mode: config.fp8KvCache,
+    family: detectedFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv: !!(detected as any)?.fp8AttentionKv,
+  })
   const hybridCacheActive = cacheTypeRequiresPaged(detected?.cacheType)
   const effectiveDistributed = requestedDistributed && !dsv4Active
   const effectiveFlashMoe = requestedFlashMoe && !effectiveDistributed && !dsv4Active
@@ -347,6 +358,7 @@ export function buildCommandPreview(
       m3Active,
       zayaCcaActive,
       turboQuantActive,
+      fp8KvActive,
       lagunaMixedSwaTurboQuantActive,
       hybridCacheActive,
     })
@@ -384,7 +396,7 @@ export function buildCommandPreview(
   if (!dsv4Active && completionBatchSize != null) parts.push('--completion-batch-size', completionBatchSize.toString())
 
   if (isVLM) parts.push('--is-mllm')
-  else if (!dsv4Active && !effectiveSmelt && !m3MediaActive && !omniBackendActive && detected?.isMultimodal && (userForceTextOnly || detected?.forceTextOnly)) {
+  else if (!dsv4Active && !effectiveSmelt && !m3MediaActive && !omniBackendActive && (detected?.isMultimodal || detectedFamily === 'lyber-hy4') && (userForceTextOnly || detected?.forceTextOnly)) {
     // Model autodetects as VL but must run TEXT-ONLY (user Force-Off, or a family
     // whose VL runtime path isn't wired). Mirrors buildArgs: --text-only forces
     // is_mllm_model->False so the engine doesn't re-autodetect VL from config.json.
@@ -394,13 +406,16 @@ export function buildCommandPreview(
   const dflash2Speculative = !dsv4Active && (config.speculativeModel
     ? (explicitDflash2 ?? /dflash2/i.test(config.speculativeModel))
     : !!detectedDflash2Path)
-  // A bundled DSpark drafter (<bundle>/dspark) runs on the single-request lane, on by default (sessions.ts).
+  // A bundled DSpark drafter (<bundle>/dspark) is on by default (sessions.ts). MiniCPM-V-4.7 drafts on the
+  // single-request lane; MiniMax-M3 / M3.1 and DeepSeek-V4.1 (textLane) keep batching and the cache stack as
+  // configured. The DSV4 family drops an external draft model, so it never overrides V4.1's draft.
   const dsparkChoice = config.useBundledDspark
-  const dsparkActive = !dsv4Active && !!bundledDspark && (dsparkChoice ?? bundledDspark.default) &&
-    !config.speculativeModel && !dflash2Speculative
+  const dsparkOverridden = !dsv4Active && (!!config.speculativeModel || dflash2Speculative)
+  const dsparkActive = !!bundledDspark && (dsparkChoice ?? bundledDspark.default) && !dsparkOverridden
+  const dsparkSingleRequest = dsparkActive && !(bundledDspark && bundledDspark.textLane)
   const cacheStackActive = dsv4Active
     ? true
-    : dflash2Speculative || dsparkActive
+    : dflash2Speculative || dsparkSingleRequest
       ? false
       : config.continuousBatching !== false
   if (cacheStackActive) {
@@ -428,19 +443,14 @@ export function buildCommandPreview(
   // and spawned by sessions.ts. Do not rebuild this fragment in the renderer.
   const cacheLaunch = buildCacheLaunchArgs({
     // DSpark's multi-turn session tier is native speculative state like DFlash2's: it keeps the SSD settings.
-    nativeSpeculativeCache: dflash2Speculative || dsparkActive,
+    nativeSpeculativeCache: dflash2Speculative || dsparkSingleRequest,
+    nativeRamCache: dsparkSingleRequest && detectedFamily === 'lyber-hy4',
     continuousBatching: cacheStackActive,
     enablePrefixCache: config.enablePrefixCache !== false,
-    usePagedCache: false,
-    enableDiskCache: !dflash2Speculative && !dsparkActive && !!diskControls.enableDiskCache,
-    enableBlockDiskCache: dflash2Speculative || dsparkActive ? config.enableBlockDiskCache !== false : exactTypedPromptDiskCache ? false : !!diskControls.enableBlockDiskCache,
-    noMemoryAwareCache: !!config.noMemoryAwareCache,
-    forceMemoryAwareCache: exactTypedPromptDiskCache || dsv4Active,
-    prefixCacheSize: config.prefixCacheSize,
-    prefixCacheMaxBytes: config.prefixCacheMaxBytes,
-    cacheMemoryMb: config.cacheMemoryMb,
+    usePagedCache: !exactTypedPromptDiskCache && config.usePagedCache === true,
+    enableDiskCache: !dflash2Speculative && !dsparkSingleRequest && !!diskControls.enableDiskCache,
+    enableBlockDiskCache: dflash2Speculative || dsparkSingleRequest ? config.enableBlockDiskCache !== false : exactTypedPromptDiskCache ? false : !!diskControls.enableBlockDiskCache,
     cacheMemoryPercent: config.cacheMemoryPercent,
-    cacheTtlMinutes: config.cacheTtlMinutes,
     effectivePagedCacheBlockSize: dsv4Active
       ? DSV4_PAGED_CACHE_BLOCK_SIZE
       : config.pagedCacheBlockSize,
@@ -458,6 +468,12 @@ export function buildCommandPreview(
   // the command preview therefore never advertises a generic stored codec.
 
   // Performance
+  parts.push(...buildFp8KvCacheLaunchArgs({
+    mode: config.fp8KvCache,
+    family: detectedFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv: !!(detected as any)?.fp8AttentionKv,
+  }))
   const streamInterval = finitePositiveInteger(config.streamInterval)
   if (streamInterval != null) parts.push('--stream-interval', streamInterval.toString())
   const maxTokens = finitePositiveInteger(config.maxTokens)
@@ -528,9 +544,11 @@ export function buildCommandPreview(
   if (!config.speculativeModel && config.useBundledDflash2 === false && hasBundledDrafter) {
     parts.push('--no-bundled-dflash2')
   }
-  if (bundledDspark && !dsv4Active) {
-    const dsparkOverridden = !!config.speculativeModel || dflash2Speculative
+  if (bundledDspark) {
     parts.push('--dspark', dsparkOverridden ? 'off' : dsparkChoice === undefined ? 'auto' : dsparkActive ? 'on' : 'off')
+    if (dsparkSingleRequest && detectedFamily === 'lyber-hy4') {
+      parts.push('--dfly2-verify', config.dfly2FastVerify ? 'fast' : 'exact')
+    }
   }
   if (compatibleExternalSpeculative) {
     parts.push('--speculative-model', effectiveSpeculativeModel)
@@ -614,7 +632,7 @@ export function SessionSettings({ sessionId, onBack }: SessionSettingsProps) {
   const [previewMetadataState, setPreviewMetadataState] = useState<'loading' | 'ready' | 'unavailable'>('loading')
   const [detectedConfig, setDetectedConfig] = useState<{ toolParser?: string; reasoningParser?: string; supportsThinking?: boolean; cacheType?: string; cacheSubtype?: string; isMultimodal?: boolean; forceTextOnly?: boolean; runtimeModalities?: string[]; isTurboQuant?: boolean; usePagedCache?: boolean; enableAutoToolChoice?: boolean; family?: string; nativeGlmSsd?: boolean; dsv4PoolQuantDefault?: boolean; architectureHints?: Record<string, string | number | boolean>; maxContextLength?: number; nativeMtp?: { supported?: boolean; adapter?: 'nemotron_lilicorr'; depth?: number; depthSource?: string; defaultMode?: 'auto' | 'off'; blockedReason?: string } } | null>(null)
   const [previewDrafters, setPreviewDrafters] = useState<Array<{ path: string; bundled?: boolean }>>([])
-  const [previewDspark, setPreviewDspark] = useState<false | { default: boolean }>(false)
+  const [previewDspark, setPreviewDspark] = useState<false | { default: boolean; textLane?: boolean }>(false)
   const explicitDflash2 = useDflash2Selection(config.speculativeModel || '')
   const sessionIdRef = useRef(sessionId)
   const resetRequestRef = useRef(0)
@@ -662,7 +680,7 @@ export function SessionSettings({ sessionId, onBack }: SessionSettingsProps) {
           if (active) {
             setConfig(current => applyBundleDsv4PoolQuantToSessionConfig(current, det))
             setPreviewDrafters(drafters)
-            setPreviewDspark(dspark ? { default: dspark.default !== false } : false)
+            setPreviewDspark(dspark ? { default: dspark.default !== false, textLane: dspark.textLane === true } : false)
             setDetectedConfig(det && det.family !== 'unknown' ? det : null)
             setPreviewMetadataState(det && det.family !== 'unknown' ? 'ready' : 'unavailable')
           }
@@ -903,7 +921,7 @@ export function SessionSettings({ sessionId, onBack }: SessionSettingsProps) {
         )}
 
         {/* Config Form */}
-        <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedConfig?.cacheType} detectedUsePagedCache={detectedConfig?.usePagedCache} detectedCacheSubtype={detectedConfig?.cacheSubtype} detectedFamily={detectedConfig?.family} detectedNativeGlmSsd={detectedConfig?.nativeGlmSsd} detectedArchitectureHints={detectedConfig?.architectureHints} detectedToolParser={detectedConfig?.toolParser} detectedReasoningParser={detectedConfig?.reasoningParser} detectedEnableAutoToolChoice={detectedConfig?.enableAutoToolChoice} detectedIsTurboQuant={detectedConfig?.isTurboQuant} detectedIsMultimodal={detectedConfig?.isMultimodal} detectedForceTextOnly={detectedConfig?.forceTextOnly} detectedRuntimeModalities={detectedConfig?.runtimeModalities} detectedMaxContext={detectedConfig?.maxContextLength} detectedNativeMtp={(detectedConfig as any)?.nativeMtp} modelType={(() => { try { return JSON.parse(session.config || '{}').modelType } catch { return undefined } })()} sessionId={sessionId} modelIdentity={`${session.modelName || ''} ${session.modelPath}`} modelPath={session.modelPath} />
+        <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedConfig?.cacheType} detectedUsePagedCache={detectedConfig?.usePagedCache} detectedCacheSubtype={detectedConfig?.cacheSubtype} detectedFamily={detectedConfig?.family} detectedNativeGlmSsd={detectedConfig?.nativeGlmSsd} detectedArchitectureHints={detectedConfig?.architectureHints} detectedToolParser={detectedConfig?.toolParser} detectedReasoningParser={detectedConfig?.reasoningParser} detectedEnableAutoToolChoice={detectedConfig?.enableAutoToolChoice} detectedIsTurboQuant={detectedConfig?.isTurboQuant} detectedFp8AttentionKv={(detectedConfig as any)?.fp8AttentionKv} detectedFp8WeightScheme={(detectedConfig as any)?.fp8WeightScheme} detectedIsMultimodal={detectedConfig?.isMultimodal} detectedForceTextOnly={detectedConfig?.forceTextOnly} detectedRuntimeModalities={detectedConfig?.runtimeModalities} detectedMaxContext={detectedConfig?.maxContextLength} detectedNativeMtp={(detectedConfig as any)?.nativeMtp} modelType={(() => { try { return JSON.parse(session.config || '{}').modelType } catch { return undefined } })()} sessionId={sessionId} modelIdentity={`${session.modelName || ''} ${session.modelPath}`} modelPath={session.modelPath} />
 
         {/* Command Preview */}
         <div className="mt-4">

@@ -3318,6 +3318,29 @@ describe("real UI model proof harness", () => {
     expect(validatePairedApiEvidence(result)).toEqual([]);
   });
 
+  it("correlates a terminal DFlash2 chat with the finished SimpleEngine timing record", () => {
+    const terminal = { responseId: "chatcmpl-real", messageId: "assistant-real" };
+    const last = {
+      request_id: "chatcmpl-real", engine_type: "simple", method: "stream_chat",
+      finish_reason: "stop", aborted: false, speculative: { kind: "dflash2" },
+      prefill: { tokens: 64, path: "dflash2" }, prompt_tokens: 256, cached_tokens: 192,
+    };
+    const correlate = (last_request: Record<string, unknown>) =>
+      correlateTerminalResponseToCacheExecution({
+        terminal, cacheSnapshot: { last_request }, turn: 1, proofRequestId: "proof-real",
+        userMessageId: "user-real", assistantMessageId: "assistant-real",
+      });
+    expect(correlate(last)).toMatchObject({
+      correlationStatus: "verified", executionRequestId: "chatcmpl-real",
+      serverObservation: { prefill_tokens: 64, cached_tokens: 192,
+        correlation_source: "chat_complete_response_id_to_simple_dflash2_last_request" },
+    });
+    expect(correlate({ ...last, request_id: "another" }).correlationStatus)
+      .toBe("partial_request_identity_mismatch");
+    expect(correlate({ ...last, aborted: true }).correlationStatus)
+      .toBe("partial_product_support_missing");
+  });
+
   it("binds the terminal response ID to the exact health cache execution", () => {
     const correlated = correlateTerminalResponseToCacheExecution({
       terminal: {
@@ -3855,6 +3878,53 @@ describe("real UI model proof harness", () => {
     );
   });
 
+  it("checks a visible Thinking to Off change on the exact subsequent turns", () => {
+    const result = goodResult();
+    result.requestedEnableThinking = true;
+    result.chatOverrides.enableThinking = true;
+    result.chatSettingsDom.reasoningMode = "On";
+    result.midConvReasoningFlip = {
+      requested: true,
+      buttonFound: true,
+      saved: true,
+      persistedEnableThinkingAfterSave: false,
+    };
+    result.bundleGenerationContract.sampling_modes = {
+      instruct: { temperature: 0.7, top_p: 0.8 },
+    };
+    const first = result.assistantMessageIds[0];
+    for (const record of result.resolvedSamplingRecords) {
+      const thinking = record.message_id === first;
+      record.values.enable_thinking = thinking;
+      if (!thinking) {
+        Object.assign(record.values, { temperature: 0.7, top_p: 0.8 });
+      }
+    }
+    Object.assign(result.resolvedSamplingKwargs, { temperature: 0.7, top_p: 0.8 });
+    expect(validateGenerationDefaultsEvidence(result)).toEqual([]);
+
+    const leaked = structuredClone(result);
+    for (const [index, id] of result.assistantMessageIds.entries()) {
+      if (index === 0) continue;
+      const trace = result.messageEventTrace.find((row: Record<string, any>) => row.messageId === id);
+      trace.events = trace.events.filter((event: Record<string, any>) => event.channel !== "reasoning");
+      result.persistedReasoningByMessage[index] = [];
+      result.renderedDom.messages.find((row: Record<string, any>) => row.messageId === id).reasoningText = "";
+    }
+    expect(validateReasoningEvidence(result, "required")).toEqual([]);
+    expect(validateReasoningEvidence(leaked, "required")).toContain(
+      "turn 2 contained reasoning with Thinking Off",
+    );
+
+    const last = result.resolvedSamplingRecords.at(-1);
+    last.values.enable_thinking = true;
+    last.values.top_p = 0.95;
+    expect(validateGenerationDefaultsEvidence(result)).toContain(
+      "UI turn 3 resolved request did not use the persisted thinking mode",
+    );
+    expect(validateGenerationDefaultsEvidence(result).join("\n")).toMatch(/resolved request record \d+ top_p=0.95 does not match 0.8/);
+  });
+
   it("rejects missing visible cache state, contradictory argv, and capacity-only telemetry", () => {
     const result = structuredClone(goodResult());
     result.serverCacheControls.controlScope = "app-mode-navigation";
@@ -3888,6 +3958,31 @@ describe("real UI model proof harness", () => {
     );
     expect(validateServerCacheEvidence(result).join("\n")).toMatch(
       /running-session toolbar|visible cache control|contradicted enabled prefix cache|contradictory --no-paged-cache|no UI turn had request-correlated/,
+    );
+  });
+
+  it("verifies a loaded DFlash2 session SSD's own tier and excludes the generic cache", () => {
+    const result = goodResult();
+    result.session.effective_config.usePagedCache = false;
+    result.serverCacheControls.initialCacheControls.usePagedCache = false;
+    result.serverCacheControls.argv = [
+      "--disable-prefix-cache", "--no-paged-cache", "--enable-block-disk-cache",
+    ];
+    Object.assign(result.server.health, {
+      engine_type: "simple",
+      native_cache: { prefix: false, paged: false, block_disk_l2: false, block_disk_only: false },
+      speculative_decoding: { enabled: true, draft_model_loaded: true },
+      cache: { dflash2_cache: { ssd: { global_budget: { max_size_bytes: 1024 } } } },
+    });
+    expect(validateServerCacheEvidence(result)).toEqual([]);
+
+    result.server.health.cache.dflash2_cache.ssd = null;
+    expect(validateServerCacheEvidence(result)).toContain(
+      "/health did not report the DFlash2 session SSD cache",
+    );
+    result.server.health.native_cache.prefix = true;
+    expect(validateServerCacheEvidence(result)).toContain(
+      "DFlash2 session cache did not exclude generic prefix and block caches",
     );
   });
 
@@ -4408,15 +4503,17 @@ describe("real UI model proof harness", () => {
     );
   });
 
-  it("attests answer prose without folding renderer chrome into it", () => {
+  it("attests answer prose and math without folding in reasoning or renderer chrome", () => {
     const source = readFileSync(
       path.resolve("scripts/live-real-ui-model-proof.mjs"),
       "utf8",
     );
     expect(source).toContain("const proseAnswer = answer?.cloneNode(true);");
     expect(source).toContain(
-      "'[data-vmlx-proof-tool-card], [data-vmlx-proof-tool-container], .code-header'",
+      "'[data-vmlx-proof-reasoning-rail], [data-vmlx-proof-tool-card], [data-vmlx-proof-tool-container], .code-header'",
     );
+    expect(source).toContain("document.createTreeWalker(proseAnswer, NodeFilter.SHOW_TEXT)");
+    expect(source).toContain("katexCount: proseAnswer?.querySelectorAll('.katex').length");
     expect(source).toContain("const readMountedInnerText = (element) =>");
     expect(source).toContain("probe.appendChild(element);");
     expect(source).toContain("document.body.appendChild(probe);");
@@ -4826,6 +4923,14 @@ describe("real UI model proof harness", () => {
       "direct/chat/stream-flow-round1",
       false,
     )).toEqual([]);
+  });
+
+  it("keeps native final reasoning before progressive content and a terminal suffix", () => {
+    const bound = { orderedChannels: ["reasoning", "content", "content", "terminal:stop"] };
+    expect(validateRawChannelOrder(bound, 2, "final", true, true)).toEqual([]);
+    expect(validateRawChannelOrder(bound, 2, "final", true)).not.toEqual([]);
+    const mixed = { orderedChannels: ["content", "reasoning", "content", "terminal:stop"] };
+    expect(validateRawChannelOrder(mixed, 2, "final", true, true)).not.toEqual([]);
   });
 
   it("does not promote a phase-0 store profile to cache-hit or tool-loop proof", () => {
@@ -6366,6 +6471,28 @@ describe("real UI model proof harness", () => {
     }
   });
 
+  it("reports a media-only receipt as a matrix failure without throwing", () => {
+    const result = goodResult();
+    result.surfaceStatus = "dual_surface_attested";
+    const fixture = createValidPairedArtifact(result);
+    try {
+      result.pairedApiArtifact = writePairedArtifactValue(
+        fixture.directory,
+        "video-only.json",
+        {
+          status: "PASS",
+          run_id: result.run_id,
+          results: { direct: { answer: "Blue" }, gateway: { answer: "Blue" } },
+        },
+      );
+      expect(validatePairedApiEvidence(result)).toEqual([
+        "paired API artifact is not the exact passing vmlx-agentic-protocol-matrix-v2 run",
+      ]);
+    } finally {
+      rmSync(fixture.directory, { recursive: true, force: true });
+    }
+  });
+
   it("keeps time-window logs and global cache deltas PARTIAL without server-emitted request IDs", () => {
     const result = goodResult();
     result.requestCorrelation = {
@@ -6474,6 +6601,40 @@ describe("native MTP surface / engine parity", () => {
 
   it("accepts an MTP bundle that renders the control", () => {
     expect(validateNativeMtpSurfaceParity(mtpBundleResult())).toEqual([]);
+  });
+
+  it("checks the visible external LiLiCorr mode and its own persisted setting", () => {
+    const result: any = nonMtpBundleResult();
+    result.requestContract = { nativeMtpMode: "adaptive" };
+    result.nativeMtpSelection = {
+      requested: true,
+      selectedMode: "adaptive",
+      persistedMode: "adaptive",
+      persistedKey: "lilicorrMode",
+    };
+    Object.assign(result.serverCacheControls.nativeMtpControl, {
+      adapter: "nemotron_lilicorr",
+      labelVisible: true,
+      modeSelectPresent: true,
+      modeOptions: ["adaptive", "off"],
+      selectedMode: "adaptive",
+    });
+    Object.assign(result.server.health.mtp, {
+      runtime_adapter: "nemotron_lilicorr",
+      runtime_active: true,
+    });
+    expect(validateNativeMtpSurfaceParity(result)).toEqual([]);
+
+    result.server.health.mtp.runtime_active = false;
+    expect(validateNativeMtpSurfaceParity(result)).toContain(
+      "Adaptive LiLiCorr was selected but /health does not attest an active LiLiCorr adapter",
+    );
+
+    result.server.health.mtp.runtime_active = true;
+    result.nativeMtpSelection.persistedKey = "nativeMtpMode";
+    expect(validateNativeMtpSurfaceParity(result)).toContain(
+      "LiLiCorr mode did not persist in its own session setting",
+    );
   });
 
   it("accepts hidden controls for witnessed weights-present runtime-unwired capability", () => {
@@ -6900,6 +7061,57 @@ describe("visible SSD-only cache policy", () => {
   });
   it("does not let policy prose override a conflicting real RAM control", () => {
     expect(visiblePagedCachePolicy({present: true, checked: true, disabled: false, policyVisible: true})).toEqual({established: true, usePagedCache: true, lockedOff: false});
+  });
+});
+
+describe("server cache controls are driven through the two-choice Prefix Cache form", () => {
+  const source = readFileSync(
+    path.resolve("scripts/live-real-ui-model-proof.mjs"),
+    "utf8",
+  );
+
+  it("reads and drives the SSD cache / RAM cache hooks, never the removed labels", () => {
+    // Both the pre-Start lane selection and the running-session capture.
+    expect(
+      source.match(/'\[data-vmlx-control="' \+ name \+ '"\] input\[type="checkbox"\]'/g),
+    ).toHaveLength(1);
+    expect(source).toContain("'[data-vmlx-control=\"' + name + '\"]'");
+    expect(source.match(/preCacheInput\('ssd-cache'\)/g)).toHaveLength(1);
+    expect(source.match(/preCacheInput\('ram-cache'\)/g)).toHaveLength(1);
+    expect(source).toContain("cacheInput('ssd-cache')");
+    expect(source).toContain("cacheInput('ram-cache')");
+    for (const removed of [
+      "preInputFor('In-Memory Paged Cache (RAM)')",
+      "preInputFor('Block Disk Cache (SSD / L2)')",
+      "inputFor('Enable Prefix Cache')",
+      "inputFor('Enable Disk Cache')",
+      "inputFor('Block Disk Cache (SSD / L2)')",
+      "inputFor('In-Memory Paged Cache (RAM)')",
+      "clickSection('In-Memory Paged Cache')",
+      "clickSection('Disk Cache')",
+      "expandSection('In-Memory Paged Cache')",
+      "'Stored Cache Quantization',",
+    ]) {
+      expect(source).not.toContain(removed);
+    }
+  });
+
+  it("reports the visible tier and its saved-key view, SSD first for the SSD-only lane", () => {
+    expect(source).toContain(
+      "tier: !ssd ? null : ssdOn ? (ramOn ? 'ram-ssd' : 'ssd') : ramOn ? 'ram' : 'off',",
+    );
+    expect(source).toContain("enablePrefixCache: ssdOn || ramOn,");
+    expect(source).toContain("usePagedCache: ssdOn && ramOn,");
+    expect(source).toContain("enableDiskCache: ssdOn && exactTypedPromptDiskLane,");
+    expect(source).toContain("enableBlockDiskCache: ssdOn && !exactTypedPromptDiskLane,");
+    expect(source).toContain("policyVisible: !!ssdInput && isVisible(ssdControl),");
+    expect(source).toContain("visibleCacheTier: initialCacheControls.tier,");
+    const ssdClick = source.indexOf("if (ssd && !ssd.checked && !ssd.disabled) {");
+    const ramClick = source.indexOf("if (ram && ram.checked && !ram.disabled) {");
+    expect(ssdClick).toBeGreaterThan(-1);
+    expect(ramClick).toBeGreaterThan(ssdClick);
+    expect(source).toContain("'SSD Cache Size (% of disk)',");
+    expect(source).toContain("'RAM Cache Size (% of RAM)',");
   });
 });
 

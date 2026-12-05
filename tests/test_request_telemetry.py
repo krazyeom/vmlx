@@ -129,6 +129,87 @@ def test_each_lane_record_matches_the_shared_panel_fixture(lane, monkeypatch):
     assert record == expected, f"{lane}: update {path} AND the panel test if this change is intended"
 
 
+def test_completed_dflash2_stream_records_its_server_request_id():
+    RT.reset()
+    engine = RT.instrument(SimpleEngine(_lane_outputs("simple-dflash2-qwen")))
+
+    async def run():
+        return [output async for output in engine.stream_chat(request_id="chatcmpl-dflash2")]
+
+    assert len(asyncio.run(run())) == 2
+    record = RT.last()
+    assert record["request_id"] == "chatcmpl-dflash2"
+    assert record["cache_detail"] == "dflash2-session"
+    assert (record["prompt_tokens"], record["cached_tokens"], record["prefill"]["tokens"]) == (4485, 4436, 49)
+
+
+
+def test_native_inkling_health_depends_on_the_attached_head():
+    from types import SimpleNamespace
+
+    from vmlx_engine.server import _native_inkling_dspark_health_status
+
+    model = SimpleNamespace(model_type="inkling2_loop")
+    engine = SimpleNamespace(_loaded=True, _model=model)
+    assert _native_inkling_dspark_health_status(engine) is None
+
+    model._inkling_native_dspark = SimpleNamespace(config=SimpleNamespace(block_size=8))
+    model._inkling_native_dspark_source = "sidecar"
+    health = _native_inkling_dspark_health_status(engine)
+    assert health == {
+        "enabled": True,
+        "method": "dspark",
+        "lane": "inkling2",
+        "draft_model_loaded": True,
+        "draft_source": "sidecar",
+        "initial_draft_tokens": 7,
+        "adaptive_width": True,
+        "request_dependent": True,
+    }
+    engine._loaded = False
+    assert _native_inkling_dspark_health_status(engine) is None
+
+
+def test_native_inkling_request_stats_do_not_leak_into_plain_ar():
+    from types import SimpleNamespace
+
+    from vmlx_engine.dspark.inkling_serving import InklingServingRun
+
+    RT.reset()
+    state = SimpleNamespace(
+        ar_tokens=17,
+        draft_rounds=3,
+        accepted=5,
+        widths={2: 2, 5: 1},
+        horizon=7,
+        ratio_temperature=None,
+        policy=SimpleNamespace(cost_snapshot=lambda: {}),
+    )
+    report = InklingServingRun.report(state)
+    engine = RT.instrument(BatchedEngine([
+        _out(1.0, 1),
+        _out(2.0, 26, finished=True, spec_stats=report),
+    ]))
+    engine.is_mllm = True
+
+    async def consume(request_id):
+        return [output async for output in engine.stream_chat(request_id=request_id)]
+
+    asyncio.run(consume("inkling-dspark"))
+    record = RT.last()
+    assert record["request_id"] == "inkling-dspark"
+    spec = record["speculative"]
+    assert (spec["kind"], spec["lane"], spec["cycles"]) == ("dspark", "inkling2", 3)
+    assert (spec["drafted"], spec["accepted"], spec["acceptance"]) == (6, 5, 5 / 6)
+    assert spec["widths"] == {2: 2, 5: 1}
+    assert spec["ar_tokens"] == 17
+
+    engine.outputs = [_out(3.0, 5, finished=True)]
+    asyncio.run(consume("inkling-ar"))
+    assert RT.last()["request_id"] == "inkling-ar"
+    assert RT.last()["speculative"] is None
+
+
 def test_batched_hit_record_has_every_panel_figure(monkeypatch):
     r = _record("batched-llm", monkeypatch)
     assert r["ttft_s"] == 0.5 and r["decode"] == {"tokens": 100, "seconds": 2.0, "tps": 50.0}
@@ -202,15 +283,15 @@ async def test_health_and_cache_stats_publish_the_record(monkeypatch):
 
 
 def test_mtp_record_is_attached_only_to_its_own_request(monkeypatch):
-    """Text lane: the mlx_lm MTP patch keeps ONE process-global record keyed by generator uid."""
-    from vmlx_engine.patches.mlx_lm_mtp import batch_generator as mtp_bg
+    """Text lane: the MTP lane keeps ONE process-global record keyed by generator uid."""
+    from vmlx_engine.text_mtp import lane_stats
     from vmlx_engine.scheduler import _native_mtp_spec_stats_for
 
-    monkeypatch.setattr(mtp_bg, "_LAST_NATIVE_MTP", {"request_id": "7", "acceptance_rate": 0.5, "drafted_tokens": 10,
+    monkeypatch.setattr(lane_stats, "_last", {"request_id": "7", "acceptance_rate": 0.5, "drafted_tokens": 10,
                                                       "accepted_tokens": 5, "cycles": 6, "final_depth": 1})
     assert _native_mtp_spec_stats_for(7)["acceptance"] == 0.5
     assert _native_mtp_spec_stats_for(8) is None          # another request's record never leaks
-    monkeypatch.setattr(mtp_bg, "_LAST_NATIVE_MTP", None)
+    monkeypatch.setattr(lane_stats, "_last", None)
     assert _native_mtp_spec_stats_for(7) is None
 
 
